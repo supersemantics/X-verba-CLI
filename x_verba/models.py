@@ -278,7 +278,9 @@ class TendencyIndicators:
 class GammaValue:
     """A single Gamma ratio with its coverage status and supporting counts."""
     value: float
-    status: str  # ABOVE_THRESHOLD | PARTIAL_COVERAGE | BELOW_THRESHOLD
+    # ABOVE_THRESHOLD | PARTIAL_COVERAGE | BELOW_THRESHOLD, or
+    # NO_CONSEQUENTIAL_ACTIONS when there is nothing to score (total 0).
+    status: str
     governed: int = 0
     total: int = 0
 
@@ -288,7 +290,12 @@ class GammaValue:
 
 @dataclass
 class GammaVariants:
-    """All Structural Gamma variants for a scan. Reference: Regeneration Handover, Part 11."""
+    """All Gamma variants for a scan. Reference: Regeneration Handover, Part 11.
+
+    `overall` is the Provisional Gamma: every checkpoint the engine credits,
+    inferred guards included. `structural` counts only declared VSL gates,
+    and is None when the code declares none.
+    """
     overall: GammaValue
     by_decision_type: Dict[str, GammaValue] = field(default_factory=dict)
     by_consequence_type: Dict[str, GammaValue] = field(default_factory=dict)
@@ -296,6 +303,7 @@ class GammaVariants:
     agent_handover: GammaValue = None
     agent_chain: GammaValue = None
     cluster: GammaValue = None
+    structural: Optional[GammaValue] = None
 
     def to_dict(self) -> dict:
         return asdict(self)

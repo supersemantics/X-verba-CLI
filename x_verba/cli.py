@@ -36,7 +36,7 @@ BANNER = """
 
 
 @click.group()
-@click.version_option(version="0.7.1", prog_name="x-verba")
+@click.version_option(version="0.8.0", prog_name="x-verba")
 def main():
     """
     X-Verba — Find the governance gaps in your AI code before your users do.
@@ -636,11 +636,22 @@ def _print_terminal_summary(results, output_path):
     console.print(f"[dim]Decision points:[/dim]        {decision_pts}")
     console.print(f"[dim]Context profile:[/dim]        {profile}")
     console.print(f"[dim]Language coverage:[/dim]      {lang_frac:.0%}")
-    gamma_str = f"{gamma_val:.2f}" if gamma_val is not None else "N/A"
-    console.print(f"[dim]Structural Gamma:[/dim]       {gamma_str}  [dim]({gamma_status})[/dim]")
-    if gamma_val is not None:
+    nothing_to_score = gamma.get("total", 0) == 0
+    gamma_str = "n/a" if nothing_to_score or gamma_val is None else f"{gamma_val:.2f}"
+    console.print(f"[dim]Provisional Gamma:[/dim]      {gamma_str}  [dim]({gamma_status})[/dim]")
+    if gamma_val is not None and not nothing_to_score:
         gamma_pct = int(round(gamma_val * 100))
-        console.print(f"[dim]  {gamma_pct}% of governance-relevant decision points have an observable governance checkpoint.[/dim]")
+        console.print(f"[dim]  {gamma_pct}% of governance-relevant decision points have a checkpoint the scan can see, inferred guards included.[/dim]")
+    structural = stats.get("gamma_variants", {}).get("structural")
+    if structural is None:
+        console.print("[dim]Structural Gamma:[/dim]       not available  [dim](no declared VSL gates)[/dim]")
+    elif structural.get("total", 0) == 0:
+        console.print("[dim]Structural Gamma:[/dim]       n/a  [dim](NO_CONSEQUENTIAL_ACTIONS)[/dim]")
+    else:
+        console.print(
+            f"[dim]Structural Gamma:[/dim]       {structural['value']:.2f}  [dim]({structural['status']}; "
+            f"{structural['governed']} of {structural['total']} behind a declared VSL gate)[/dim]"
+        )
     actions = stats.get("agent_actions") or {}
     if (actions.get("total") or {}).get("total"):
         t, tools, models = actions["total"], actions.get("tools", {}), actions.get("model_calls", {})

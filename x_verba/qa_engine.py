@@ -15,6 +15,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .models import DeltaDirection, MetricDelta, Severity, VerificationResult
 
+# Same spelling as engine.NO_CONSEQUENTIAL_ACTIONS (not imported: engine imports this module's peers).
+NO_CONSEQUENTIAL_ACTIONS = "NO_CONSEQUENTIAL_ACTIONS"
+
 # ── Severity constants (Section 2.4 of the governance baselines plan) ───────
 
 GAMMA_VALUE_DROP_SEVERITY = Severity.HIGH
@@ -87,6 +90,9 @@ class GovernanceVerificationEngine:
 
         deltas.append(self._compare_gamma(baseline, current))
         deltas.append(self._compare_coverage(baseline, current))
+        structural_delta = self._compare_structural_gamma(baseline, current)
+        if structural_delta is not None:
+            deltas.append(structural_delta)
         deltas.append(self._compare_governance_status(baseline, current))
         deltas.extend(self._compare_decision_inventory(baseline, current))
         deltas.extend(self._compare_ai_providers(baseline, current))
@@ -101,50 +107,82 @@ class GovernanceVerificationEngine:
     # ── Per-metric comparisons ───────────────────────────────────────────────
 
     def _compare_gamma(self, baseline: dict, current: dict) -> MetricDelta:
+        """Provisional Gamma (gamma_variants.overall). Before x-verba 0.8.0 the
+        same number was called Structural Gamma; baselines saved then compare
+        the same way."""
         b = _get(baseline, "summary", "gamma_variants", "overall", default={}) or {}
         c = _get(current, "summary", "gamma_variants", "overall", default={}) or {}
+        return self._gamma_delta("provisional_gamma", "Provisional Gamma", b, c)
+
+    def _compare_structural_gamma(self, baseline: dict, current: dict) -> Optional[MetricDelta]:
+        """Structural Gamma (declared VSL gates only), when either scan has one."""
+        b = _get(baseline, "summary", "gamma_variants", "structural", default=None)
+        c = _get(current, "summary", "gamma_variants", "structural", default=None)
+        if b is None and c is None:
+            return None
+        if b is None:
+            return MetricDelta(
+                metric="structural_gamma", baseline_value=None, current_value=c,
+                direction=DeltaDirection.IMPROVED, severity=Severity.INFO,
+                description="Structural Gamma now available: the code declares VSL gates",
+            )
+        if c is None:
+            return MetricDelta(
+                metric="structural_gamma", baseline_value=b, current_value=None,
+                direction=DeltaDirection.REGRESSED, severity=GAMMA_STATUS_DOWNGRADE_SEVERITY,
+                description="Structural Gamma lost: the code no longer declares VSL gates",
+            )
+        return self._gamma_delta("structural_gamma", "Structural Gamma", b, c)
+
+    def _gamma_delta(self, metric: str, label: str, b: dict, c: dict) -> MetricDelta:
         b_value, b_status = b.get("value"), b.get("status")
         c_value, c_status = c.get("value"), c.get("status")
+        if NO_CONSEQUENTIAL_ACTIONS in (b_status, c_status):
+            return MetricDelta(
+                metric=metric, baseline_value=b, current_value=c,
+                direction=DeltaDirection.STABLE, severity=Severity.INFO,
+                description=f"{label}: nothing to score in one scan ({b_status} -> {c_status})",
+            )
 
         if _status_rank(c_status) < _status_rank(b_status):
             return MetricDelta(
-                metric="structural_gamma",
+                metric=metric,
                 baseline_value=b, current_value=c,
                 direction=DeltaDirection.REGRESSED,
                 severity=GAMMA_STATUS_DOWNGRADE_SEVERITY,
-                description=f"Structural Gamma status downgraded: {b_status} -> {c_status}",
+                description=f"{label} status downgraded: {b_status} -> {c_status}",
             )
         if _status_rank(c_status) > _status_rank(b_status):
             return MetricDelta(
-                metric="structural_gamma",
+                metric=metric,
                 baseline_value=b, current_value=c,
                 direction=DeltaDirection.IMPROVED,
                 severity=GAMMA_STATUS_UPGRADE_SEVERITY,
-                description=f"Structural Gamma status improved: {b_status} -> {c_status}",
+                description=f"{label} status improved: {b_status} -> {c_status}",
             )
         if isinstance(b_value, (int, float)) and isinstance(c_value, (int, float)):
             if c_value > b_value:
                 return MetricDelta(
-                    metric="structural_gamma",
+                    metric=metric,
                     baseline_value=b, current_value=c,
                     direction=DeltaDirection.IMPROVED,
                     severity=Severity.INFO,
-                    description=f"Structural Gamma improved: {b_value:.2f} -> {c_value:.2f}",
+                    description=f"{label} improved: {b_value:.2f} -> {c_value:.2f}",
                 )
             if c_value < b_value:
                 return MetricDelta(
-                    metric="structural_gamma",
+                    metric=metric,
                     baseline_value=b, current_value=c,
                     direction=DeltaDirection.REGRESSED,
                     severity=GAMMA_VALUE_DROP_SEVERITY,
-                    description=f"Structural Gamma dropped: {b_value:.2f} -> {c_value:.2f}",
+                    description=f"{label} dropped: {b_value:.2f} -> {c_value:.2f}",
                 )
         return MetricDelta(
-            metric="structural_gamma",
+            metric=metric,
             baseline_value=b, current_value=c,
             direction=DeltaDirection.STABLE,
             severity=Severity.INFO,
-            description="Structural Gamma unchanged",
+            description=f"{label} unchanged",
         )
 
     def _compare_coverage(self, baseline: dict, current: dict) -> MetricDelta:
