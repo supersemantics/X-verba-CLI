@@ -296,8 +296,11 @@ def test_csharp_use_vsl_gates_governs_the_named_tool(tmp_path):
     vsl = results["vsl"]
     assert vsl["gates"][0]["name"] == "refund-cap"  # read through the const string
     assert vsl["gated_tools"] == ["issue_refund"]
-    assert _breakdown(results)["tool issue_refund"] is True
-    assert "tool delete_account" not in _breakdown(results)  # no gate names it
+    breakdown = _breakdown(results)
+    assert breakdown["issue_refund"] is True
+    # 0.8.1: a tool no gate names is still a tool the model can call.
+    assert breakdown["delete_account"] is False
+    assert "tool issue_refund" not in breakdown  # counted once, under its own name
 
 
 # ── Provisional and Structural Gamma ──────────────────────────────────────────────

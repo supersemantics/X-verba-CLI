@@ -54,6 +54,7 @@ from .graph import reachability_from as _reachability_from
 from .graph import propagation_potential as _propagation_potential
 from .graph import PAGERANK_DAMPING, PAGERANK_ITERATIONS
 from . import vsl as _vsl
+from . import tool_patterns as _tool_patterns
 
 console = Console()
 
@@ -3705,6 +3706,57 @@ def _agent_tool_actions(content: str, rel_path: str, lines: list, vsl_report) ->
     return pairs
 
 
+def _add_pattern_agent_tools(primitives: dict, parsed: list, base_path: Path, vsl_report) -> None:
+    """TypeScript/JavaScript and C# tools the model can call (tool_patterns.py):
+    one (decision point, consequence) pair each, as for a Python @tool.
+    Governed when a VSL gate covers the tool's definition, or the scan sees a
+    guard in front of its body. Runs before _add_vsl_guarded_actions, so a
+    gated tool is counted once, under its own name."""
+    norm = lambda s: str(s or "").replace("\\", "/")
+    lines_by_file: Dict[str, list] = {}
+    for fd in parsed:
+        try:
+            rel = fd["path"].relative_to(base_path)
+        except ValueError:
+            rel = fd["path"]
+        lines_by_file[norm(rel)] = fd.get("lines") or []
+    counted = {norm(dp.get("location")) for dp in primitives["decision_points"] if dp.get("type") == "agent_tool_call"}
+    for tool in _tool_patterns.find_tools(parsed, base_path):
+        location = f"{tool['file']}:{tool['line']}"
+        if location in counted:
+            continue
+        counted.add(location)
+        lines = lines_by_file.get(tool["file"], [])
+        vsl_pre_node = None
+        if vsl_report is not None:
+            for ln in range(tool["start"], tool["end"] + 1):
+                vsl_pre_node = vsl_report.pre_node_for(tool["file"], ln)
+                if vsl_pre_node:
+                    break
+        body_line = min(tool["start"] + 1, tool["end"])
+        pre_node = _strongest_pre_node(_assess_pre_node_strength(lines, body_line, language="pattern"), vsl_pre_node)
+        primitives["decision_points"].append({
+            "type": "agent_tool_call",
+            "location": location,
+            "line": tool["line"],
+            "condition": f"tool {tool['name']}",
+            "call": f"tool:{tool['name']}",
+            "framework": tool["framework"],
+            "branches": 1,
+            "severity": "high",
+            "pre_node": pre_node,
+        })
+        primitives["consequences"].append({
+            "decision_location": location,
+            "decision_type": "agent_tool_call",
+            "consequence_type": "agent_tool_call",
+            "location": location,
+            "action": f"agent tool {tool['name']}",
+            "reversible": True,
+            "severity": "high",
+        })
+
+
 def _add_vsl_guarded_actions(primitives: dict, vsl_report) -> None:
     """Count each action a VSL wiring names as a consequential action,
     governed by its gate: a tool a gate names, a graph node behind a gate
@@ -4284,7 +4336,7 @@ class ScanEngine:
             "scan_date": datetime.now(timezone.utc).isoformat(),
             "repo": str(path),
             "identity_key": identity_key,
-            "verba_version": "0.8.0",
+            "verba_version": "0.8.1",
             "context_profile": self.context_profile,
             "all_frameworks": self.all_frameworks,
             "reviewed": False,
@@ -4926,6 +4978,14 @@ class ScanEngine:
                 except Exception as e:
                     if self.verbose:
                         console.print(f"[dim]Constraint scan error in {rel_path}: {e}[/dim]")
+
+        # Tools the model can call in TypeScript/JavaScript and C#
+        # (tool_patterns.py), as @tool is for Python.
+        try:
+            _add_pattern_agent_tools(primitives, parsed, base_path, self.vsl_report)
+        except Exception as e:
+            if self.verbose:
+                console.print(f"[dim]TS/C# tool scan error: {e}[/dim]")
 
         # Actions a VSL wiring names count as consequential (vsl.py).
         try:

@@ -429,7 +429,17 @@ X-Verba looks for safeguards you've already built:
 - **VSL gates** — `PreNode`/`Invariant` gates from VSL, in Python, TypeScript and C#, wired in front of graph nodes, tools, ROS 2 callbacks or an explicit `await gate(...)`. Credited from their wiring, and the only checkpoints that count toward Structural Γ; see "VSL gates" below.
 
 ### Agent Actions
-Every `@tool` function an agent's model can call, and every AI model integration, is a consequential action in its own right, counted in Gamma and shown on its own scorecard line (`Agent Actions Governed: 7 / 8 (tools 6/7, model calls 1/1)`). A model call counts as governed with a Pre-Node plus human review, or a VSL gate in front of it.
+Every tool an agent's model can call, and every AI model integration, is a consequential action in its own right, counted in Gamma and shown on its own scorecard line (`Agent Actions Governed: 7 / 8 (tools 6/7, model calls 1/1)`). A tool counts as governed when a VSL gate covers it or the scan sees a guard in front of it; a model call, with a Pre-Node plus human review, or a VSL gate in front of it.
+
+Tools are found in these forms, whether or not anything governs them:
+
+| Language | Tool definitions recognised |
+|---|---|
+| Python | `@tool` functions (LangChain, Microsoft Agent Framework) |
+| TypeScript/JavaScript | LangChain.js `tool(fn, { name })`, `DynamicStructuredTool`, `DynamicTool`, `class … extends StructuredTool`; OpenAI Agents SDK `tool({ name })`; Vercel AI SDK `tool({ execute })`; Mastra `createTool({ id })`; MCP servers `server.tool(…)` / `server.registerTool(…)` |
+| C# | `AIFunctionFactory.Create(…)` (Microsoft.Extensions.AI, Microsoft Agent Framework), Semantic Kernel `[KernelFunction]`, MCP `[McpServerTool]`, OpenAI .NET `ChatTool.CreateFunctionTool(…)` |
+
+In TypeScript/JavaScript a tool is recognised only in a file that imports its framework, so a project's own `tool()` helper is not mistaken for one. An MCP server built on the low-level `CallToolRequestSchema` handler, rather than `tool`/`registerTool`, is not yet recognised.
 
 ### VSL gates
 If a repository uses VSL (VERBA Specification Language), X-Verba lists its gates and credits the code each one guards. A gate counts toward Structural Γ, and the action it guards counts as consequential even where the scan finds no side effect of its own: a developer who put a gate there has said it matters. It reads the wiring only. It does **not** verify whether a gate's Gamma monitor measures anything, or whether the gate holds at runtime: the VSL ledger's `enforcement()` shows that.
