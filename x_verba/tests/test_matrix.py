@@ -195,7 +195,7 @@ class TestMetrics:
                              gamma.agent_chain, gamma.cluster):
             assert gamma_value is not None
             assert 0.0 <= gamma_value.value <= 1.0
-            assert gamma_value.status in ("ABOVE_THRESHOLD", "PARTIAL_COVERAGE", "BELOW_THRESHOLD")
+            assert gamma_value.status in ("ABOVE_THRESHOLD", "PARTIAL_COVERAGE", "BELOW_THRESHOLD", "NO_CONSEQUENTIAL_ACTIONS")
 
 
 # ── Category 5: Algorithm results ─────────────────────────────────────────────
@@ -320,9 +320,10 @@ class TestEmptyRepo:
         assert summary["ai_integrations_detected"] == 0
         assert empty_results["no_ai_context"] is True
 
-        # Gamma must always be a float, never None / NO_AI_INTEGRATIONS
-        assert summary["structural_gamma"] is not None
-        assert isinstance(summary["structural_gamma"], float)
+        # Provisional Gamma is always a float, never None / NO_AI_INTEGRATIONS;
+        # Structural Gamma is None with no declared VSL gates.
+        assert isinstance(summary["provisional_gamma"], float)
+        assert summary["structural_gamma"] is None
         assert summary["governance_status"] != "NO_AI_INTEGRATIONS"
 
         # Backwards-compatible keys still present
@@ -555,7 +556,7 @@ class TestVerification:
         current["summary"]["critical"] = baseline["summary"]["critical"]  # no other change
         vr = GovernanceVerificationEngine().compare(baseline, current)
         # status downgrade is CRITICAL severity REGRESSED direction
-        gamma_delta = next(d for d in vr.deltas if d.metric == "structural_gamma")
+        gamma_delta = next(d for d in vr.deltas if d.metric == "provisional_gamma")
         from x_verba.models import Severity, DeltaDirection
         assert gamma_delta.severity == Severity.CRITICAL
         assert gamma_delta.direction == DeltaDirection.REGRESSED

@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.8.0
+
+Every VSL package is recognised, in Python, TypeScript and C#, and Gamma is
+reported twice: a Provisional Gamma for every checkpoint the scan can see, and
+a Structural Gamma for declared VSL gates only.
+
+**Before:** X-Verba recognised vsl-core with vsl-langgraph's `gated_node` and
+vsl-langchain's `VSLToolMiddleware`, in Python only. The four official VSL
+starters, each with a gate in front of every action, all scored Structural
+Gamma 0.00: the LangGraph starter's gate-node pattern was not credited,
+vsl-maf's middleware was not read, and the TypeScript and .NET starters were
+not detected as VSL at all. A scan that found nothing to score showed
+`0.00 / 1.0 [BELOW_THRESHOLD]`. The one Gamma mixed inferred guards with
+declared gates.
+
+**After:**
+- **Provisional and Structural Gamma.** `summary.provisional_gamma` is what
+  `structural_gamma` held before: every checkpoint credited, inferred guards
+  included. `summary.structural_gamma` now counts only declared VSL gates
+  (`gamma_variants.structural`), and is `null` when the code declares none.
+  The scorecard, the CLI summary and the YAML/Markdown reports show both.
+  `qa` compares Provisional Gamma, and Structural Gamma when either scan has one.
+- **Nothing to score is not a failure.** A Gamma over zero decision points has
+  the status `NO_CONSEQUENTIAL_ACTIONS` and shows as `n/a`.
+- **Every VSL package.** Python: the vsl-langgraph gate-node pattern
+  (`route_on_denial`), vsl-maf `VSLFunctionMiddleware`, vsl-agt
+  `VSLInterceptor` and `track()`, vsl-ros2's gated callbacks, publishers and
+  clients. TypeScript/JavaScript: `@supersemantics/vsl-core` and
+  `@supersemantics/vsl-langgraph`. C#: `SuperSemantics.Vsl` and
+  `SuperSemantics.Vsl.AgentFramework` (`UseVslGate(s)` with
+  `AIFunctionFactory.Create`). See `x_verba/vsl_patterns.py` for TypeScript and C#.
+- **An action a VSL gate names counts as consequential,** and as governed by
+  that gate, unless the scan already counts it: a developer who gated it has
+  said it matters. Ungated tools are counted only where the scan finds them.
+- **Recorded actions.** `vsl.records_actions` is true for `write_action`,
+  `writeAction`, `WriteAction` or vsl-agt's `track()`, and the scorecard says
+  whether the code records decisions and actions.
+- **No more "declared F1/F2".** vsl-core 0.4 takes no F2 claim; the scorecard
+  and report notes no longer mention one.
+
+| Scan | 0.7.1 | 0.8.0 Provisional | 0.8.0 Structural |
+|---|---|---|---|
+| VSL starter, LangGraph (Python) | 0.00 (0 of 0) | 1.00 (3 of 3) | 1.00 |
+| VSL starter, Agent Framework (Python) | 0.00 (0 of 5) | 0.60 (3 of 5) | 0.60 |
+| VSL starter, LangGraph.js | 0.00 (0 of 1) | 0.75 (3 of 4) | 0.75 |
+| VSL starter, Agent Framework (.NET) | 0.00 (0 of 0) | 1.00 (3 of 3) | 1.00 |
+| CareAssist with VSL | 1.00 (8 of 8) | 1.00 (8 of 8) | 1.00 |
+| CareAssist without VSL | 0.00 (0 of 9) | 0.00 (0 of 9) | not available |
+
+The ungoverned items left in the two starters are the agent's own run
+(`agent.run`, `graph.invoke`), which has no gate of its own.
+
+**Why:** X-Verba is how people check VSL code, so it must read every VSL
+package; and only a declared gate is evidence enough for a Structural Gamma.
+
+**Tests:** 138 pass (129 before, with the two that held the old meaning of
+`structural_gamma` rewritten, plus `tests/test_vsl_adapters.py`).
+
 ## 0.7.1
 
 Fixes found by scanning public agent repositories (TradingAgents, TaskWeaver,

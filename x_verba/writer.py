@@ -45,8 +45,9 @@ GAMMA_ABOVE_THRESHOLD = 0.9
 GAMMA_PARTIAL_THRESHOLD = 0.5
 
 GAMMA_PROXY_NOTE = (
-    "Structural proxy only — not runtime Gamma. "
-    "Measures whether governance mechanisms are structurally present."
+    "Provisional Gamma counts every governance checkpoint the scan can see, inferred guards "
+    "included. Structural Gamma counts only declared VSL gates. Neither is runtime evidence: "
+    "a VSL ledger's enforcement record shows whether the gates held."
 )
 
 
@@ -58,6 +59,8 @@ def _gamma_interpretation(status: str, value) -> str:
             "still applies to decision points, error handling, and control flow "
             "regardless of AI presence — see the Gamma value above."
         )
+    if status == "NO_CONSEQUENTIAL_ACTIONS":
+        return "No consequential actions found, so there is nothing to score."
     if status == "ABOVE_THRESHOLD":
         return f"Structural governance coverage meets the {int(GAMMA_ABOVE_THRESHOLD*100)}% sufficiency threshold."
     if status == "PARTIAL_COVERAGE":
@@ -272,7 +275,7 @@ class OutputWriter:
                 "domain": None,
                 "governance_authority": None,
                 "scan_date": self.results.get("scan_date", ""),
-                "verba_version": self.results.get("verba_version", "0.7.1"),
+                "verba_version": self.results.get("verba_version", "0.8.0"),
                 "context_profile": self.results.get("context_profile", "ai-app"),
                 "framework_scope": "all" if self.results.get("all_frameworks") else "openai, langchain, langgraph (default)",
                 "reviewed": False,
@@ -475,11 +478,11 @@ class OutputWriter:
         gamma = summary.get("gamma_variants", {}).get("overall", {})
         lines += self._section(
             "SECTION 13 — GOVERNANCE SCORE",
-            "Structural Gamma = Governed Decision Points / Total Decision Points",
-            "Target: >= 0.9. Below 0.5 = structurally ungoverned.",
-            "Note: this is a structural proxy, not runtime Gamma.",
+            "Provisional Gamma = Governed Decision Points / Total Decision Points, inferred guards included",
+            "Structural Gamma = the same, counting only declared VSL gates (absent without them)",
+            "Target: >= 0.9. Below 0.5 = structurally ungoverned. Neither is runtime Gamma.",
         )
-        lines.append(self._render_gamma_yaml(gamma))
+        lines.append(self._render_gamma_yaml(gamma, summary.get("gamma_variants", {}).get("structural")))
 
         # Next steps
         lines += self._section("SECTION 14 — NEXT STEPS")
@@ -505,7 +508,7 @@ class OutputWriter:
         high = summary.get("high", 0)
         medium = summary.get("medium", 0)
         files = summary.get("files_scanned", 0)
-        gamma = summary.get("structural_gamma")
+        gamma = summary.get("provisional_gamma", summary.get("structural_gamma"))
         status = summary.get("governance_status", "UNKNOWN")
 
         data = {
@@ -518,7 +521,8 @@ class OutputWriter:
                     "medium": medium,
                     "total": critical + high + medium,
                 },
-                "structural_gamma_proxy": gamma,
+                "provisional_gamma": gamma,
+                "structural_gamma": summary.get("structural_gamma") if "provisional_gamma" in summary else None,
                 "governance_status": status,
             }
         }
@@ -901,7 +905,7 @@ class OutputWriter:
                 "tendency_score": tendency.get("score"),
                 "t_amplification_active": tendency.get("t_amplification_active"),
                 "pre_node_proximity": tendency.get("pre_node_proximity"),
-                "structural_gamma_overall": overall_gamma.get("value"),
+                "provisional_gamma_overall": overall_gamma.get("value"),
                 "gamma_critical": critical_gamma.get("value"),
                 "gamma_agent_handover": handover_gamma.get("value"),
             }
@@ -981,11 +985,17 @@ class OutputWriter:
         }
         return yaml.dump(data, default_flow_style=False, allow_unicode=True)
 
-    def _render_gamma_yaml(self, gamma: dict) -> str:
+    def _render_gamma_yaml(self, gamma: dict, structural: dict | None = None) -> str:
         value = gamma.get("value")
         status = gamma.get("status", "UNKNOWN")
         data = {
-            "structural_gamma": {
+            "structural_gamma": None if structural is None else {
+                "value": structural.get("value"),
+                "status": structural.get("status"),
+                "governed_by_declared_vsl_gates": structural.get("governed", 0),
+                "total_decision_points": structural.get("total", 0),
+            },
+            "provisional_gamma": {
                 "value": value,
                 "threshold": GAMMA_ABOVE_THRESHOLD,
                 "status": status,
@@ -1335,7 +1345,8 @@ class OutputWriter:
         critical = summary.get("critical", 0)
         high = summary.get("high", 0)
         coverage = summary.get("governance_coverage", "N/A")
-        gamma_val = summary.get("structural_gamma")
+        gamma_val = summary.get("provisional_gamma", summary.get("structural_gamma"))
+        structural_val = summary.get("structural_gamma") if "provisional_gamma" in summary else None
         files = summary.get("files_scanned", 0)
 
         lines.append(
@@ -1350,8 +1361,11 @@ class OutputWriter:
         lines.append(f"| Governance coverage | {coverage} |")
         gamma_display = str(gamma_val) if gamma_val is not None else "N/A"
         lines.append(
-            f"| Structural Gamma proxy | {gamma_display} "
+            f"| Provisional Gamma | {gamma_display} "
             f"({'below threshold' if gamma_val is not None and gamma_val < 0.9 else 'N/A' if gamma_val is None else 'at threshold'}) |"
+        )
+        lines.append(
+            f"| Structural Gamma | {structural_val if structural_val is not None else 'not available (no declared VSL gates)'} |"
         )
         lines.append("")
 
@@ -1484,7 +1498,13 @@ class OutputWriter:
         gamma_value = gamma.get("value")
         gamma_status = gamma.get("status", "UNKNOWN")
         gamma_str = f"{gamma_value:.2f}" if gamma_value is not None else "N/A"
-        lines.append(f"**Structural Gamma:** {gamma_str} [{gamma_status}]")
+        lines.append(f"**Provisional Gamma:** {gamma_str} [{gamma_status}]")
+        structural = summary.get("gamma_variants", {}).get("structural") if isinstance(summary, dict) else None
+        lines.append("")
+        lines.append(
+            f"**Structural Gamma:** {structural['value']:.2f} [{structural['status']}]"
+            if structural else "**Structural Gamma:** not available (no declared VSL gates)"
+        )
         lines.append("")
         lines.append(_gamma_interpretation(gamma_status, gamma_value))
         lines.append("")

@@ -34,9 +34,9 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
-VSL_MODULE_ROOTS = ("vsl_core", "vsl_langgraph", "vsl_langchain")
+VSL_MODULE_ROOTS = ("vsl_core", "vsl_langgraph", "vsl_langchain", "vsl_maf", "vsl_agt", "vsl_ros2")
 GATE_CONSTRUCTORS = {"PreNode": "PreNode", "Invariant": "Invariant", "ClusterPreNode": "PreNode"}
 COMPILE_METHODS = {"compile_pre_node": "PreNode", "compile_invariant": "Invariant"}
 MODEL_CALL_METHODS = {"invoke", "ainvoke", "stream", "astream", "batch", "abatch"}
@@ -74,6 +74,10 @@ class VslReport:
     gates_model_call: bool = False
     model_call_gate: Optional[str] = None  # label of the gate in front of the model call
     records_gate_decisions: bool = False
+    records_actions: bool = False  # write_action / track(): the ledger can show enforcement
+    # Actions a VSL wiring names, so they count as consequential even where the
+    # engine finds no side effect of its own: {file, line, start, end, name, gate}.
+    guarded_actions: List[Dict[str, Any]] = field(default_factory=list)
     denial_nodes: Dict[str, Dict[str, str]] = field(default_factory=dict)  # file -> {node: label}
     human_authorisations: List[Dict[str, str]] = field(default_factory=list)
 
@@ -118,14 +122,16 @@ class VslReport:
             "gated_tools": sorted(self.gated_tools),
             "gates_model_call": self.gates_model_call,
             "records_gate_decisions": self.records_gate_decisions,
+            "records_actions": self.records_actions,
+            "guarded_actions": sorted(f"{a['file']}:{a['line']} {a['name']}" for a in self.guarded_actions),
             "denial_nodes": sorted(
                 f"{file}:{node}" for file, nodes in self.denial_nodes.items() for node in nodes
             ),
             "human_authorisations": list(self.human_authorisations),
             "note": (
                 "VSL gates are credited as governance checkpoints from their wiring. "
-                "This does not verify their declared F1/F2 assurance, their Gamma "
-                "monitors, or that they fire at runtime."
+                "This does not verify their Gamma monitors or that they fire at "
+                "runtime: the VSL ledger's enforcement record shows that."
             ),
         }
 
@@ -260,7 +266,15 @@ def analyse(parsed_files: List[dict], base_path: Path) -> VslReport:
         if _imports_vsl(tree):
             report.detected = True
             files.append(parsed)
-    if not report.detected:
+
+    # TypeScript/JavaScript and C#: the same wiring, read by pattern.
+    from . import vsl_patterns
+    vsl_patterns.analyse_pattern_files(
+        parsed_files, base_path, report, _gate_label,
+        make_scope=lambda **kw: _GatedScope(**kw),
+        make_gate=lambda **kw: VslGate(**kw),
+    )
+    if not report.detected or not files:
         return report
 
     # Pass A: declared gates, compiled-gate variables, gate-decision records.
@@ -279,6 +293,8 @@ def analyse(parsed_files: List[dict], base_path: Path) -> VslReport:
                     ))
                 if name == "write_gate_decision":
                     report.records_gate_decisions = True
+                if name in ("write_action", "track", "record_action"):
+                    report.records_actions = True
             if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
                 target = node.targets[0] if node.targets else None
                 name = _call_name(node.value.func)
@@ -328,9 +344,51 @@ def analyse(parsed_files: List[dict], base_path: Path) -> VslReport:
             report.gates_model_call = True
             report.model_call_gate = report.model_call_gate or gate
 
+    def add_action(f: _File, func_name: Optional[str], gate: str, label: str, line: Optional[int] = None) -> None:
+        """An action the wiring names: guarded by `gate`, counted as consequential."""
+        fn = f.functions.get(func_name) if func_name else None
+        if fn is not None:
+            add_scope(f, func_name, gate)
+            report.guarded_actions.append({
+                "file": f.rel, "line": fn.lineno, "start": fn.lineno,
+                "end": getattr(fn, "end_lineno", fn.lineno), "name": label, "gate": gate,
+            })
+        elif line is not None:
+            report.guarded_actions.append({
+                "file": f.rel, "line": line, "start": line, "end": line, "name": label, "gate": gate,
+            })
+
+    def first_gate(expr: Optional[ast.AST]) -> Optional[ast.AST]:
+        """The first gate of a gates argument: a gate, or a list/tuple of gates."""
+        if isinstance(expr, (ast.List, ast.Tuple)):
+            return expr.elts[0] if expr.elts else None
+        return expr
+
+    def callee_name(expr: Optional[ast.AST]) -> Optional[str]:
+        """`fn` or `self.fn`: the function a callback names."""
+        if isinstance(expr, ast.Name):
+            return expr.id
+        if isinstance(expr, ast.Attribute):
+            return expr.attr
+        return None
+
     # Pass B: what each gate guards.
     for f in files:
         tool_node_vars: Dict[str, List[str]] = {}
+        # Graph nodes by name: the function each runs, and which are gate nodes.
+        node_functions: Dict[str, str] = {}
+        gate_nodes: Dict[str, str] = {}
+        for node in ast.walk(f.tree):
+            if isinstance(node, ast.Call) and _call_name(node.func) == "add_node" and len(node.args) >= 2:
+                node_name, target = node.args[0], node.args[1]
+                if not (isinstance(node_name, ast.Constant) and isinstance(node_name.value, str)):
+                    continue
+                if isinstance(target, ast.Name):
+                    node_functions[node_name.value] = target.id
+                elif isinstance(target, ast.Call) and _call_name(target.func) == "gated_node" and target.args:
+                    gate_nodes[node_name.value] = label_for(target.args[0])
+                    if len(target.args) > 1 and isinstance(target.args[1], ast.Name):
+                        node_functions[node_name.value] = target.args[1].id
         for node in ast.walk(f.tree):
             if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
                 if _call_name(node.value.func) == "ToolNode" and node.value.args:
@@ -382,6 +440,77 @@ def analyse(parsed_files: List[dict], base_path: Path) -> VslReport:
                         f"VSL denial route to '{target.value}'"
                     )
 
+            # add_conditional_edges("gate_node", route_on_denial("blocked", "next"))
+            # — vsl-langgraph's gate-node pattern: "next" runs only once the gate
+            # node's gate has passed, so the action node it names is guarded.
+            if name == "add_conditional_edges" and len(node.args) >= 2:
+                source, router = node.args[0], node.args[1]
+                if (
+                    isinstance(source, ast.Constant) and source.value in gate_nodes
+                    and isinstance(router, ast.Call) and _call_name(router.func) == "route_on_denial"
+                    and len(router.args) >= 2
+                    and isinstance(router.args[1], ast.Constant) and isinstance(router.args[1].value, str)
+                ):
+                    allowed = router.args[1].value
+                    gate = gate_nodes[source.value]
+                    if allowed not in gate_nodes and allowed in node_functions:
+                        report.gated_graph_nodes.setdefault(f.rel, {})[allowed] = gate
+                        add_action(f, node_functions[allowed], gate, f"graph node {allowed}")
+
+            # VSLFunctionMiddleware(gate, function_name="tool") — vsl-maf.
+            if name == "VSLFunctionMiddleware":
+                kw = {k.arg: k.value for k in node.keywords if k.arg}
+                gate_expr = node.args[0] if node.args else kw.get("gate")
+                tool = kw.get("function_name")
+                if gate_expr is not None and isinstance(tool, ast.Constant) and isinstance(tool.value, str):
+                    report.gated_tools[tool.value] = label_for(gate_expr)
+
+            # VSLInterceptor({"tool": [gates]}) — vsl-agt (Agent Hooks, and the
+            # AGT ToolCallInterceptor that wraps it).
+            if name == "VSLInterceptor":
+                mapping = node.args[0] if node.args else next(
+                    (k.value for k in node.keywords if k.arg == "gates"), None)
+                if isinstance(mapping, ast.Dict):
+                    for key, value in zip(mapping.keys, mapping.values):
+                        gate_expr = first_gate(value)
+                        if isinstance(key, ast.Constant) and isinstance(key.value, str) and gate_expr is not None:
+                            report.gated_tools[key.value] = label_for(gate_expr)
+
+            # vsl-ros2: gated callbacks run behind their gates; gated publishers
+            # and clients guard each publish or call.
+            if name in ("gated_subscription_callback", "gated_service_callback") and node.args:
+                kw = {k.arg: k.value for k in node.keywords if k.arg}
+                gate_expr = first_gate(node.args[1] if len(node.args) > 1 else kw.get("gates"))
+                if gate_expr is not None:
+                    fn_name = callee_name(node.args[0])
+                    add_action(f, fn_name, label_for(gate_expr), f"ROS 2 callback {fn_name}", line=node.lineno)
+            if name == "gated_goal_callback":
+                kw = {k.arg: k.value for k in node.keywords if k.arg}
+                gate_expr = first_gate(node.args[0] if node.args else kw.get("gates"))
+                fn_name = callee_name(kw.get("goal_callback"))
+                if gate_expr is not None:
+                    add_action(f, fn_name, label_for(gate_expr), f"ROS 2 action goal {fn_name or ''}".strip(), line=node.lineno)
+            if name in ("create_gated_subscription", "create_gated_service"):
+                kw = {k.arg: k.value for k in node.keywords if k.arg}
+                callback = node.args[3] if len(node.args) > 3 else kw.get("callback")
+                gates_pos = 5 if name == "create_gated_subscription" else 4
+                gate_expr = first_gate(node.args[gates_pos] if len(node.args) > gates_pos else kw.get("gates"))
+                if gate_expr is not None:
+                    fn_name = callee_name(callback)
+                    add_action(f, fn_name, label_for(gate_expr), f"ROS 2 callback {fn_name}", line=node.lineno)
+            if name in ("create_gated_publisher", "GatedPublisher", "GatedClient", "GatedActionClient"):
+                kw = {k.arg: k.value for k in node.keywords if k.arg}
+                gates_pos = {"create_gated_publisher": 4, "GatedPublisher": 1, "GatedClient": 1, "GatedActionClient": 1}[name]
+                gate_expr = first_gate(node.args[gates_pos] if len(node.args) > gates_pos else kw.get("gates"))
+                if gate_expr is not None:
+                    what = "publish" if "Publisher" in name or name == "create_gated_publisher" else "call"
+                    add_action(f, None, label_for(gate_expr), f"ROS 2 gated {what}", line=node.lineno)
+
+            # tracker.track(fn, tool_name="tool") — vsl-agt: the tool's runs are
+            # recorded, and it is gated by the interceptor's gates for that name.
+            if name == "track" and node.args and isinstance(node.args[0], ast.Name):
+                report.records_actions = True
+
             # VSLToolMiddleware({"tool": gate}) — vsl-langchain.
             if name == "VSLToolMiddleware":
                 mapping = node.args[0] if node.args else next(
@@ -429,6 +558,10 @@ def analyse(parsed_files: List[dict], base_path: Path) -> VslReport:
     # list lives in (ToolNode), or any file defining it as an @tool function
     # (VSLToolMiddleware names tools, not files). A same-named helper in an
     # unrelated module is not credited.
+    definitions: Dict[str, int] = {}
+    for f in all_files:
+        for fn_name in f.functions:
+            definitions[fn_name] = definitions.get(fn_name, 0) + 1
     for f in all_files:
         for tool, gate in report.gated_tools.items():
             fn = f.functions.get(tool)
@@ -436,5 +569,10 @@ def analyse(parsed_files: List[dict], base_path: Path) -> VslReport:
                 continue
             if f.rel in gated_tool_files.get(tool, set()) or _is_tool_function(fn):
                 add_scope(f, tool, gate)
+            elif definitions.get(tool) == 1:
+                # A plain function the wiring names (vsl-maf, vsl-agt, a tool
+                # built without @tool): credited where it is the only one of
+                # that name, and counted as an action of its own.
+                add_action(f, tool, gate, f"tool {tool}")
 
     return report

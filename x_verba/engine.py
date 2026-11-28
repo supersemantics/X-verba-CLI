@@ -3705,6 +3705,52 @@ def _agent_tool_actions(content: str, rel_path: str, lines: list, vsl_report) ->
     return pairs
 
 
+def _add_vsl_guarded_actions(primitives: dict, vsl_report) -> None:
+    """Count each action a VSL wiring names as a consequential action,
+    governed by its gate: a tool a gate names, a graph node behind a gate
+    node, a gated ROS 2 callback or publisher, and the same in TypeScript
+    and C#. If a gate was put in front of it, the developer has said it
+    is consequential. Skipped where the scan already counts it: an @tool
+    action at the same place, or a consequence found inside it."""
+    if vsl_report is None or not vsl_report.guarded_actions:
+        return
+    norm = lambda s: str(s or "").replace("\\", "/")
+    counted = {norm(dp.get("location")) for dp in primitives["decision_points"] if dp.get("type") == "agent_tool_call"}
+    consequence_lines: Dict[str, List[int]] = {}
+    for c in primitives["consequences"]:
+        file, _, line = norm(c.get("location")).rpartition(":")
+        if line.isdigit():
+            consequence_lines.setdefault(file, []).append(int(line))
+    seen = set()
+    for action in vsl_report.guarded_actions:
+        location = f"{action['file']}:{action['line']}"
+        if location in counted or location in seen:
+            continue
+        if any(action["start"] <= ln <= action["end"] for ln in consequence_lines.get(action["file"], [])):
+            continue
+        seen.add(location)
+        pre_node = {"type": "vsl_gate", "strength": _vsl.VSL_GATE_STRENGTH, "evidence_line": action["gate"]}
+        primitives["decision_points"].append({
+            "type": "agent_tool_call",
+            "location": location,
+            "line": action["line"],
+            "condition": action["name"],
+            "call": f"tool:{action['name']}",
+            "branches": 1,
+            "severity": "high",
+            "pre_node": pre_node,
+        })
+        primitives["consequences"].append({
+            "decision_location": location,
+            "decision_type": "agent_tool_call",
+            "consequence_type": "agent_tool_call",
+            "location": location,
+            "action": f"VSL-gated {action['name']}",
+            "reversible": True,
+            "severity": "high",
+        })
+
+
 def _agent_action_summary(gamma_variants) -> dict:
     """Governed/total for each kind of agent action, plus both together."""
     by_type = gamma_variants.by_consequence_type
@@ -3749,9 +3795,16 @@ def _agent_action_lines(summary: dict) -> list:
         kinds = ", ".join(f"{n} {k}" for k, n in sorted(vsl.get("gates_by_kind", {}).items()))
         lines.append(f"VSL Gates Recognised:              {vsl['gates_total']}  ({kinds})")
         lines.append(
-            "  Credited from their wiring. Not verified: declared F1/F2 assurance, "
-            "Gamma monitors, or runtime behaviour."
+            "  Credited from their wiring. Not verified: Gamma monitors, or whether they hold at runtime."
         )
+        if vsl.get("records_actions"):
+            lines.append(
+                "  Records decisions and actions: the VSL ledger's enforcement() can show each gate decided first."
+            )
+        elif vsl.get("records_gate_decisions"):
+            lines.append(
+                "  Records gate decisions, not actions: add write_action so the ledger can show enforcement."
+            )
     for human in vsl.get("human_authorisations") or []:
         lines.append(f"Human Authorisation:               {human['kind']} ({human['location']})")
     return lines
@@ -4231,7 +4284,7 @@ class ScanEngine:
             "scan_date": datetime.now(timezone.utc).isoformat(),
             "repo": str(path),
             "identity_key": identity_key,
-            "verba_version": "0.7.1",
+            "verba_version": "0.8.0",
             "context_profile": self.context_profile,
             "all_frameworks": self.all_frameworks,
             "reviewed": False,
@@ -4388,7 +4441,10 @@ class ScanEngine:
 
             t15 = progress.add_task("Pass 15 — Computing Gamma variants...", total=None)
             try:
-                gamma_variants = GammaVariantsBuilder().compute(primitives, decision_graph, agent_graph)
+                gamma_variants = GammaVariantsBuilder().compute(
+                    primitives, decision_graph, agent_graph,
+                    vsl_detected=bool(getattr(self, "vsl_report", None) and self.vsl_report.detected),
+                )
             except Exception:
                 empty = GammaValue(value=0.0, status="BELOW_THRESHOLD", governed=0, total=0)
                 gamma_variants = GammaVariants(overall=empty, critical=empty, agent_handover=empty, agent_chain=empty, cluster=empty)
@@ -4800,7 +4856,10 @@ class ScanEngine:
                     decision_analyser = getattr(self, decision_analyser_attr)
                     pattern_decision_points = decision_analyser.analyse(content, str(rel_path))
                     for dp in pattern_decision_points:
-                        dp["pre_node"] = _assess_pre_node_strength(lines, dp["line"])
+                        dp["pre_node"] = _strongest_pre_node(
+                            _assess_pre_node_strength(lines, dp["line"]),
+                            self.vsl_report.pre_node_for(str(rel_path), dp["line"]),
+                        )
                     primitives["decision_points"].extend(pattern_decision_points)
 
                     # Pass 2 — classify consequences of each decision point
@@ -4867,6 +4926,13 @@ class ScanEngine:
                 except Exception as e:
                     if self.verbose:
                         console.print(f"[dim]Constraint scan error in {rel_path}: {e}[/dim]")
+
+        # Actions a VSL wiring names count as consequential (vsl.py).
+        try:
+            _add_vsl_guarded_actions(primitives, self.vsl_report)
+        except Exception as e:
+            if self.verbose:
+                console.print(f"[dim]VSL guarded-action scan error: {e}[/dim]")
 
         # Cluster detection
         try:
@@ -5557,6 +5623,7 @@ class ScanEngine:
                 "agent_handover": gamma_variants.agent_handover.to_dict(),
                 "agent_chain": gamma_variants.agent_chain.to_dict(),
                 "cluster": gamma_variants.cluster.to_dict(),
+                "structural": gamma_variants.structural.to_dict() if gamma_variants.structural else None,
             },
             "top_decisions": {
                 "most_influential": list(algorithms.get("pagerank", {}).items())[:5],
@@ -5569,7 +5636,14 @@ class ScanEngine:
             # SCORECARD section both display.
             "agent_actions": _agent_action_summary(gamma_variants),
             "vsl": _vsl_summary(getattr(self, "vsl_report", None)),
-            "structural_gamma": gamma_variants.overall.value,
+            # Provisional Gamma: every checkpoint the engine credits, inferred
+            # guards included. Structural Gamma: declared VSL gates only, None
+            # when the code declares none (x-verba 0.8.0; before that,
+            # structural_gamma held what is now provisional_gamma).
+            "provisional_gamma": gamma_variants.overall.value,
+            "provisional_gamma_status": gamma_variants.overall.status,
+            "structural_gamma": gamma_variants.structural.value if gamma_variants.structural else None,
+            "structural_gamma_status": gamma_variants.structural.status if gamma_variants.structural else None,
             "governance_coverage": f"{round(gamma_variants.overall.value * 100)}%",
             "governance_status": gamma_variants.overall.status,
         }
@@ -6284,6 +6358,12 @@ GAMMA_ABOVE_THRESHOLD = 0.9
 GAMMA_PARTIAL_THRESHOLD = 0.5
 
 
+NO_CONSEQUENTIAL_ACTIONS = "NO_CONSEQUENTIAL_ACTIONS"
+
+# Checkpoint types that count toward Structural Gamma: declared, not inferred.
+STRUCTURAL_CHECKPOINT_TYPES = frozenset({"vsl_gate"})
+
+
 def _gamma_status(value: float) -> str:
     """Classify a Gamma ratio (0.0-1.0) into a coverage status band."""
     if value >= GAMMA_ABOVE_THRESHOLD:
@@ -6474,7 +6554,9 @@ class TendencyAnalyzer:
 class GammaVariantsBuilder:
     """Pass 15 — compute Structural Gamma across decision-type, consequence-type, criticality, and agent dimensions."""
 
-    def compute(self, primitives: dict, decision_graph: DecisionGraph, agent_graph: AgentGraph) -> GammaVariants:
+    def compute(
+        self, primitives: dict, decision_graph: DecisionGraph, agent_graph: AgentGraph, vsl_detected: bool = False
+    ) -> GammaVariants:
         # Only count decision points that lead to a consequential action —
         # decision_graph.nodes contains every decision point detected (including
         # null checks, simple loops, ternaries with no downstream consequence),
@@ -6488,6 +6570,20 @@ class GammaVariantsBuilder:
         ]
 
         overall = self._gamma(sum(1 for n in nodes if n.governed), len(nodes))
+
+        # Structural Gamma: the same decision points, counting only those
+        # governed by a declared checkpoint (a wired VSL gate). Inferred
+        # guards count toward the Provisional Gamma (`overall`) only.
+        structural = None
+        if vsl_detected:
+            checkpoint_type = {
+                dp.get("location"): (dp.get("pre_node") or {}).get("type")
+                for dp in primitives.get("decision_points", [])
+            }
+            structural = self._gamma(
+                sum(1 for n in nodes if n.governed and checkpoint_type.get(n.id) in STRUCTURAL_CHECKPOINT_TYPES),
+                len(nodes),
+            )
 
         by_decision_type: Dict[str, GammaValue] = {}
         for dp_type in {n.decision_type for n in nodes}:
@@ -6533,10 +6629,14 @@ class GammaVariantsBuilder:
             agent_handover=agent_handover,
             agent_chain=agent_chain,
             cluster=cluster,
+            structural=structural,
         )
 
     @staticmethod
     def _gamma(governed: int, total: int) -> GammaValue:
+        if total == 0:
+            # Nothing to score is not a failing score.
+            return GammaValue(value=0.0, status=NO_CONSEQUENTIAL_ACTIONS, governed=0, total=0)
         value = _safe_ratio(governed, total)
         # Status is computed from the precise ratio (so a value right at a
         # threshold boundary isn't misclassified by display rounding), but the
@@ -6646,13 +6746,29 @@ class ReportBuilder:
 
         overall = gamma_variants.overall
         ungoverned = overall.total - overall.governed
-        lines.append(
-            f"Structural Gamma:                  {overall.value:.2f} / 1.0  [{overall.status}]"
-        )
-        gamma_pct = int(round(overall.value * 100))
-        lines.append(
-            f"  ({gamma_pct}% of governance-relevant decision points have an observable governance checkpoint.)"
-        )
+        structural = gamma_variants.structural
+        if overall.total == 0:
+            lines.append("Provisional Gamma:                 n/a  [NO_CONSEQUENTIAL_ACTIONS]")
+            lines.append("  (No consequential actions found, so there is nothing to score.)")
+        else:
+            lines.append(
+                f"Provisional Gamma:                 {overall.value:.2f} / 1.0  [{overall.status}]"
+            )
+            gamma_pct = int(round(overall.value * 100))
+            lines.append(
+                f"  ({gamma_pct}% of governance-relevant decision points have a governance checkpoint the scan can see,"
+                " inferred guards included.)"
+            )
+        if structural is None:
+            lines.append("Structural Gamma:                  not available  (no declared VSL gates)")
+            lines.append("  (Only declared gates give a Structural Gamma: add VSL gates in front of consequential actions.)")
+        elif structural.total == 0:
+            lines.append("Structural Gamma:                  n/a  [NO_CONSEQUENTIAL_ACTIONS]")
+        else:
+            lines.append(
+                f"Structural Gamma:                  {structural.value:.2f} / 1.0  [{structural.status}]"
+                f"  ({structural.governed} of {structural.total} behind a declared VSL gate)"
+            )
         lines.append(f"  ├─ Total Decision Points:        {overall.total}")
         lines.append(
             f"  ├─ Governed Decision Points:     {overall.governed} ({_pct(overall.governed, overall.total)})"

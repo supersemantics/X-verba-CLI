@@ -231,10 +231,19 @@ def test_gated_tools_and_model_call_are_governed(governed):
     assert "refund-within-policy" in tool_dp["pre_node"]["evidence_line"]
 
 
-def test_vsl_raises_structural_gamma(ungoverned, governed):
-    before = ungoverned["summary"]["structural_gamma"]
-    after = governed["summary"]["structural_gamma"]
+def test_vsl_raises_provisional_gamma(ungoverned, governed):
+    before = ungoverned["summary"]["provisional_gamma"]
+    after = governed["summary"]["provisional_gamma"]
     assert after > before
+
+
+def test_only_declared_vsl_gates_give_a_structural_gamma(ungoverned, governed):
+    assert ungoverned["summary"]["structural_gamma"] is None
+    structural = governed["summary"]["gamma_variants"]["structural"]
+    assert structural["governed"] > 0 and structural["total"] > 0
+    assert governed["summary"]["structural_gamma"] == structural["value"]
+    # Structural counts a subset of what Provisional credits.
+    assert structural["governed"] <= governed["summary"]["gamma_variants"]["overall"]["governed"]
 
 
 def test_handovers_into_gated_nodes_are_governed(governed):

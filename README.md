@@ -426,13 +426,25 @@ X-Verba looks for safeguards you've already built:
 - **Allow/deny lists** — Whitelisting permitted operations
 - **Audit trails** — Logging consequential decisions
 - **Circuit breakers** — Stopping escalation after N steps
-- **VSL gates** — `PreNode`/`Invariant` gates from vsl-core, wired in front of graph nodes (`gated_node`), tools (a gated `ToolNode`, `VSLToolMiddleware`) or an explicit `await gate(...)`. Credited from their wiring; see "VSL gates" below.
+- **VSL gates** — `PreNode`/`Invariant` gates from VSL, in Python, TypeScript and C#, wired in front of graph nodes, tools, ROS 2 callbacks or an explicit `await gate(...)`. Credited from their wiring, and the only checkpoints that count toward Structural Γ; see "VSL gates" below.
 
 ### Agent Actions
-Every `@tool` function an agent's model can call, and every AI model integration, is a consequential action in its own right, counted in Structural Gamma and shown on its own scorecard line (`Agent Actions Governed: 7 / 8 (tools 6/7, model calls 1/1)`). A model call counts as governed with a Pre-Node plus human review, or a VSL gate in front of it.
+Every `@tool` function an agent's model can call, and every AI model integration, is a consequential action in its own right, counted in Gamma and shown on its own scorecard line (`Agent Actions Governed: 7 / 8 (tools 6/7, model calls 1/1)`). A model call counts as governed with a Pre-Node plus human review, or a VSL gate in front of it.
 
 ### VSL gates
-If a repository uses VSL (VERBA Specification Language: vsl-core with the vsl-langgraph or vsl-langchain adapter), X-Verba lists its gates and credits the code each one guards. It reads the wiring only. It does **not** verify whether a gate's declared F1/F2 assurance is honest, whether its Gamma monitor measures anything, or whether the gate fires at runtime.
+If a repository uses VSL (VERBA Specification Language), X-Verba lists its gates and credits the code each one guards. A gate counts toward Structural Γ, and the action it guards counts as consequential even where the scan finds no side effect of its own: a developer who put a gate there has said it matters. It reads the wiring only. It does **not** verify whether a gate's Gamma monitor measures anything, or whether the gate holds at runtime: the VSL ledger's `enforcement()` shows that.
+
+| Language | Packages | Wiring recognised |
+|---|---|---|
+| Python | vsl-core, vsl-langgraph | `gated_node(gate, node)`; the gate-node pattern (`add_conditional_edges("gate", route_on_denial("blocked", "next"))` governs `next`); a gated `ToolNode` |
+| Python | vsl-langchain | `VSLToolMiddleware({"tool": gate})` |
+| Python | vsl-maf | `VSLFunctionMiddleware(gate, function_name="tool")` |
+| Python | vsl-agt (Microsoft Agent Governance Toolkit) | `VSLInterceptor({"tool": [gates]})`, `VSLToolCallInterceptor.track(fn)` |
+| Python | vsl-ros2 | `gated_service_callback`, `gated_subscription_callback`, `gated_goal_callback`, `create_gated_service`/`_subscription`/`_publisher`, `GatedPublisher`, `GatedClient`, `GatedActionClient` |
+| TypeScript/JavaScript | @supersemantics/vsl-core, @supersemantics/vsl-langgraph | `new PreNode({name})`/`new Invariant({name})`, `compilePreNode`/`compileInvariant`, `gatedNode`, the gate-node pattern with `routeOnDenial`, `await gate(...)` |
+| C# | SuperSemantics.Vsl, SuperSemantics.Vsl.AgentFramework | `new PreNode(...)`/`Invariant x = new(...)`, `CompilePreNode`/`CompileInvariant`, `UseVslGate`/`UseVslGates(..., functionName: "tool")` with `AIFunctionFactory.Create(Tools.Method, "tool")`, `await gate(...)` |
+
+The scorecard also says whether the code records gate decisions (`write_gate_decision`) and actions (`write_action`, or `track()` in vsl-agt): with both, a VSL ledger can show enforcement at runtime.
 
 ### Human authorisation
 A "no human review" finding is satisfied by a mechanism in the code, not by words in it: an action that cannot run without a vsl-core `HumanAuthorisedTransition` (a parameter of that type), or LangGraph's human-in-the-loop (`interrupt()`, or a graph compiled with `interrupt_before`/`interrupt_after`). Each one found is listed on the scorecard (`Human Authorisation:`).
@@ -467,8 +479,9 @@ Output:
 → Critical findings: 8
 → High findings: 12
 → Medium findings: 7
-→ Structural Gamma (Γ): 0.35 / 1.0
-  (35% of decision points have governance safeguards)
+→ Provisional Gamma (Γ): 0.35 / 1.0
+  (35% of decision points have a checkpoint the scan can see)
+→ Structural Gamma (Γ): not available (no declared VSL gates)
 ```
 
 ### 2. Open the Report
@@ -534,24 +547,28 @@ Fails your build if:
 
 **Γ = Governed Decision Points / Total Decision Points**
 
-Decision points here are the consequential ones: those followed by a side effect (a payment, a database write, an email, an external API call…) and, since 0.7.0, every agent action (each tool the model can call, each model call).
+Decision points here are the consequential ones: those followed by a side effect (a payment, a database write, an email, an external API call…), every agent action (each tool the model can call, each model call), and every action a VSL gate is wired in front of.
 
-- **Γ = 1.0** — Every decision is safeguarded
-- **Γ = 0.75** — 75% of decisions have governance
-- **Γ = 0.5** — Half your decisions are unprotected
-- **Γ = 0.0** — No governance detected anywhere
+X-Verba reports Γ twice, by what counts as governed:
+
+| | Counts as governed | Available for |
+|---|---|---|
+| **Provisional Γ** | every checkpoint the scan can see: guards it infers (a check that raises before the action, a permission or schema check) and declared VSL gates | any repository |
+| **Structural Γ** | only declared VSL gates: a `PreNode` or `Invariant` compiled by a VSL adapter and wired in front of the action | code that declares VSL gates; otherwise "not available" |
+
+An inferred guard is a good sign, not a guarantee: the scan cannot tell whether that check stops the action or only logs. A VSL gate is a declared checkpoint, named and wired in front of a specific action, so only it earns a Structural Γ. Neither is runtime evidence. For that, a VSL agent's ledger records each gate decision and each action, and `enforcement()` shows whether every gate decided first.
+
+- **Γ = 1.0**: every consequential decision has a checkpoint
+- **Γ = 0.5**: half of them are unprotected
+- **Γ = 0.0**: none of them has one
+- **n/a, NO_CONSEQUENTIAL_ACTIONS**: the scan found nothing to score, which is not a failing score
 
 **Safe default:** Γ ≥ 0.9
 
-**What Γ measures:** Structural preparedness. Does your code have governance mechanisms in place? 
-
-**What Γ does NOT measure:** 
+**What Γ does NOT measure:**
 - Runtime behavior (static analysis only)
-- Whether governance actually *works* (that's runtime verification)
 - Whether policies are sensible (you decide that)
 - Compliance with regulations (governance is necessary but not sufficient)
-
-Think of Γ as a "hygiene check" — like a linter for governance. A high Γ means you're prepared. A low Γ means you're exposed.
 
 ---
 
