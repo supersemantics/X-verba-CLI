@@ -45,8 +45,14 @@ _CS_CONSTRUCT = re.compile(
     r"(?:\b(PreNode|Invariant|var)\s+([A-Za-z_]\w*)\s*=\s*)?new\s*(PreNode|Invariant)?\s*\(\s*([^,)\n]+)"
 )
 _CS_CONST = re.compile(r"\bconst\s+string\s+([A-Za-z_]\w*)\s*=\s*\"([^\"]*)\"")
-_JS_COMPILE = re.compile(r"([A-Za-z_$][\w$]*)\s*=\s*[\w$.]*\.compile(PreNode|Invariant)\(\s*([\w$.]+)")
-_CS_COMPILE = re.compile(r"([A-Za-z_]\w*)\s*=\s*[\w.]*\.Compile(PreNode|Invariant)\(\s*([\w.]+)")
+# `gate = adapter.compileInvariant(x)`, or straight off a new adapter:
+# `gate = new LangGraphAdapter().compileInvariant(x)`.
+_JS_COMPILE = re.compile(
+    r"([A-Za-z_$][\w$]*)\s*=\s*(?:new\s+[\w$.]+\s*\([^)]*\)\s*)?[\w$.]*\.compile(PreNode|Invariant)\(\s*([\w$.]+)"
+)
+_CS_COMPILE = re.compile(
+    r"([A-Za-z_]\w*)\s*=\s*(?:new\s*[\w.]*\s*\([^)]*\)\s*)?[\w.]*\.Compile(PreNode|Invariant)\(\s*([\w.]+)"
+)
 
 _JS_ADD_NODE = re.compile(r"\.addNode\(\s*[\"'`]([^\"'`]+)[\"'`]\s*,\s*(gatedNode\(\s*([\w$.]+)\s*,\s*([\w$.]+)|[\w$.]+)")
 _JS_ROUTE = re.compile(
@@ -106,6 +112,21 @@ def _paren_end(text: str, open_at: int) -> int:
                 return i
         i += 1
     return -1
+
+
+def _enclosing_block_end(text: str, index: int) -> Optional[int]:
+    """Last line of the innermost `{...}` block holding `index`, or None."""
+    depth, i = 0, index
+    while i > 0:
+        i -= 1
+        c = text[i]
+        if c == "}":
+            depth += 1
+        elif c == "{":
+            if depth == 0:
+                return _line_of(text, _brace_end(text, i))
+            depth -= 1
+    return None
 
 
 def _cs_methods(text: str) -> Dict[str, Tuple[int, int]]:
@@ -286,6 +307,14 @@ def analyse_pattern_files(
                 if start <= line <= end:
                     report.gated_scopes.append(make_scope(file=rel, function=fn, start=line, end=end, gate=label_of(var)))
                     break
+            else:
+                # An anonymous function, such as a tool's handler: the rest of
+                # the block the gate is awaited in.
+                end = _enclosing_block_end(text, m.start())
+                if end is not None:
+                    report.gated_scopes.append(
+                        make_scope(file=rel, function="(anonymous)", start=line, end=end, gate=label_of(var))
+                    )
 
     # C#: a tool a UseVslGate(s) call names, defined by the method AIFunctionFactory
     # wraps. Credited where exactly one VSL file defines a method of that name.

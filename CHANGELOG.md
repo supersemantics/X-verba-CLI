@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.8.1
+
+Tools the model can call are counted in TypeScript/JavaScript and C#, governed
+or not, as `@tool` functions are in Python.
+
+**Before:** in these languages, a tool counted only when a VSL gate named it.
+An ungated tool was invisible: it was neither governed nor ungoverned, so a
+.NET or TypeScript agent with no governance looked emptier than it was, and
+its Gamma ignored the actions that mattered most. The Vercel AI chatbot
+template showed `tools 0/0`.
+
+**After:** `x_verba/tool_patterns.py` finds tool definitions by pattern, and
+each one is an agent action, ungoverned unless a VSL gate covers it or the
+scan sees a guard in front of it.
+
+- **TypeScript/JavaScript** (only in files that import the framework):
+  - LangChain.js `tool(fn, { name })`, `DynamicStructuredTool`, `DynamicTool`
+    and `class … extends StructuredTool`.
+  - OpenAI Agents SDK `tool({ name })`.
+  - Vercel AI SDK `tool({ execute })`, named by its key, its variable, or the
+    factory that returns it.
+  - Mastra `createTool({ id })`.
+  - MCP servers `server.tool(…)` / `server.registerTool(…)`, from
+    `@modelcontextprotocol/sdk` or `@modelcontextprotocol/server`, with the
+    name read through a `const`.
+- **C#:**
+  - `AIFunctionFactory.Create(…)`. The tool is placed on the method it wraps
+    when exactly one file defines it, and on the call otherwise.
+    `Create(variable, …)` with no name is library plumbing and is skipped.
+  - Semantic Kernel `[KernelFunction]`.
+  - MCP `[McpServerTool]`.
+  - OpenAI .NET `ChatTool.CreateFunctionTool(…)`.
+- **One count per gated tool.** A gated tool is counted once, under its own
+  name: the .NET starter's `issue_refund`, not `tool issue_refund`.
+- **VSL gates inside anonymous handlers.** A gate awaited inside an anonymous
+  handler (`tool(async (input) => { await capGate(input); … })`) now governs
+  it. The VSL scan also reads a gate compiled straight off a new adapter
+  (`new LangGraphAdapter().compileInvariant(x)`).
+
+| Repo | 0.8.0 | 0.8.1 |
+|---|---|---|
+| VSL starters (all four) | unchanged | unchanged; .NET tools named `issue_refund` rather than `tool issue_refund` |
+| CareAssist with VSL / without | 1.00 (8 of 8) / 0.00 (0 of 9) | unchanged |
+| vercel/ai-chatbot | Γ 0.05 (1/21), tools 0/0 | Γ 0.04 (1/26), tools 0/5 |
+| modelcontextprotocol/servers | Γ 0.03 (1/35), tools 0/18 (Python servers only) | Γ 0.01 (1/87), tools 0/70 (filesystem, memory and more in TypeScript) |
+| openai/openai-agents-js | Γ 0.29 (18/62), tools 0/0 | Γ 0.26 (18/68), tools 0/6 (in `integration-tests/`) |
+| modelcontextprotocol/csharp-sdk | 0/0 | 0/0 (its `AIFunctionFactory.Create(method, …)` plumbing is not a tool) |
+
+Scores fall where tools were invisible before. That is the point: those tools
+were always there, ungoverned.
+
+**Tests:** 147 pass (138 before; `tests/test_pattern_tools.py` adds 9). The
+0.8.0 test that pinned the old gap (`delete_account` not counted) now expects
+it to be counted, and ungoverned.
+
 ## 0.8.0
 
 Every VSL package is recognised, in Python, TypeScript and C#, and Gamma is
