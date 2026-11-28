@@ -43,6 +43,7 @@ scan sees a guard in front of it.
 |---|---|---|
 | VSL starters (all four) | unchanged | unchanged; .NET tools named `issue_refund` rather than `tool issue_refund` |
 | CareAssist with VSL / without | 1.00 (8 of 8) / 0.00 (0 of 9) | unchanged |
+| Free Scan featured: TradingAgents v0.7.1, TaskWeaver, AutoGPT | Γ 0.05 (4/77), 0.18 (44/239), 0.22 (612/2736) | unchanged: no TypeScript or C# tools |
 | vercel/ai-chatbot | Γ 0.05 (1/21), tools 0/0 | Γ 0.04 (1/26), tools 0/5 |
 | modelcontextprotocol/servers | Γ 0.03 (1/35), tools 0/18 (Python servers only) | Γ 0.01 (1/87), tools 0/70 (filesystem, memory and more in TypeScript) |
 | openai/openai-agents-js | Γ 0.29 (18/62), tools 0/0 | Γ 0.26 (18/68), tools 0/6 (in `integration-tests/`) |
