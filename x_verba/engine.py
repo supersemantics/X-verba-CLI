@@ -4336,7 +4336,7 @@ class ScanEngine:
             "scan_date": datetime.now(timezone.utc).isoformat(),
             "repo": str(path),
             "identity_key": identity_key,
-            "verba_version": "0.8.1",
+            "verba_version": "0.8.2",
             "context_profile": self.context_profile,
             "all_frameworks": self.all_frameworks,
             "reviewed": False,

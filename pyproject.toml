@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "x-verba"
-version = "0.8.1"
+version = "0.8.2"
 description = "Find the governance gaps in your code before your users do."
 readme = "README.md"
-license = "MIT"
+license = "Apache-2.0"
 authors = [
   { name = "Super Semantics", email = "hello@supersemantics.org" }
 ]

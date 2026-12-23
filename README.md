@@ -886,9 +886,9 @@ The most valuable contribution: **Point X-Verba at a real-world incident.** Shar
 
 ## License
 
-MIT. Use it, fork it, embed it, commercialize it. No restrictions.
+Apache License 2.0. See [LICENSE](https://github.com/supersemantics/X-verba-CLI/blob/HEAD/LICENSE). Use it, fork it, embed it, commercialize it. If you pass it on, keep the licence and notices, and say which files you changed.
 
-The DC taxonomy, Stabilisation Operators, and Verbanatomy framework are published under Creative Commons Attribution 4.0. X-Verba's implementation is the work of Super Semantics, licensed MIT.
+The DC taxonomy, Stabilisation Operators, and Verbanatomy framework are published under Creative Commons Attribution 4.0. X-Verba's implementation is the work of Super Semantics, licensed Apache 2.0.
 
 ---
 

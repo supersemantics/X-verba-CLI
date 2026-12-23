@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.2
+
+**Before:** the MIT License.
+
+**After:** the Apache License 2.0, which also gives users a licence to any patents contributors hold on their work. Nothing else changes: the code behaves as in 0.8.1.
+
+Versions up to 0.8.1 stay under the MIT License.
+
 ## 0.8.1
 
 Tools the model can call are counted in TypeScript/JavaScript and C#, governed
