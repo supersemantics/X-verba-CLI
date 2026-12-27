@@ -21,7 +21,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-supported-3178C6?logo=typescript&logoColor=white)](https://github.com/microsoft/TypeScript)
 [![Go](https://img.shields.io/badge/Go-supported-00ADD8?logo=go&logoColor=white)](https://github.com/golang/go)
 [![Rust](https://img.shields.io/badge/Rust-supported-000000?logo=rust&logoColor=white)](https://github.com/rust-lang/rust)
-[![C#](https://img.shields.io/badge/C%23-supported-239120?logo=csharp&logoColor=white)](https://github.com/dotnet/csharp)
+[![C#](https://img.shields.io/badge/C%23-supported-239120?logo=csharp&logoColor=white)](https://learn.microsoft.com/dotnet/csharp/)
 
 ### Detailed Language Support
 
@@ -62,8 +62,8 @@ the same precision bar as the three above:
 [![Cohere](https://img.shields.io/badge/Cohere---all--frameworks-39594D)](https://github.com/cohere-ai/cohere-python)
 [![AWS Bedrock](https://img.shields.io/badge/AWS_Bedrock---all--frameworks-FF9900?logo=amazonwebservices&logoColor=white)](https://github.com/boto/boto3)
 [![Mistral](https://img.shields.io/badge/Mistral---all--frameworks-FA520F)](https://github.com/mistralai/client-python)
-[![Perplexity](https://img.shields.io/badge/Perplexity---all--frameworks-1FB8CD)](https://github.com/ppl-ai/api-discussion)
-[![OpenRouter](https://img.shields.io/badge/OpenRouter---all--frameworks-6467F2)](https://github.com/OpenRouterTeam/openrouter-runner)
+[![Perplexity](https://img.shields.io/badge/Perplexity---all--frameworks-1FB8CD)](https://docs.perplexity.ai)
+[![OpenRouter](https://img.shields.io/badge/OpenRouter---all--frameworks-6467F2)](https://openrouter.ai/docs)
 [![xAI](https://img.shields.io/badge/xAI---all--frameworks-000000)](https://github.com/xai-org/xai-sdk-python)
 [![Replicate](https://img.shields.io/badge/Replicate---all--frameworks-000000)](https://github.com/replicate/replicate-python)
 [![Hugging Face](https://img.shields.io/badge/Hugging_Face---all--frameworks-FFD21E?logo=huggingface&logoColor=black)](https://github.com/huggingface/transformers)
@@ -96,13 +96,13 @@ runs at full breadth, regardless of scan scope.
 [![LangGraph.js](https://img.shields.io/badge/LangGraph.js-supported-1C3C3C)](https://github.com/langchain-ai/langgraphjs)
 [![Microsoft Agent Framework](https://img.shields.io/badge/Microsoft_Agent_Framework-supported-00A4EF?logo=microsoft&logoColor=white)](https://github.com/microsoft/agent-framework)
 [![Haystack](https://img.shields.io/badge/Haystack-supported-09C5C1)](https://github.com/deepset-ai/haystack)
-[![AutoGen](https://img.shields.io/badge/AutoGen-supported-00A4EF)](https://github.com/microsoft/autogen)
+[![AutoGen](https://img.shields.io/badge/AutoGen-supported-00A4EF)](https://microsoft.github.io/autogen/stable/)
 [![Semantic Kernel](https://img.shields.io/badge/Semantic_Kernel-supported-7B68EE)](https://github.com/microsoft/semantic-kernel)
 
 **List-composition** — a constructor keyword (`agents=`, `participants=`, `sub_agents=`, `members=`) whose value is a flat list of agents.
 
 [![CrewAI](https://img.shields.io/badge/CrewAI-supported-FF5A5F)](https://github.com/crewAIInc/crewAI)
-[![AutoGen](https://img.shields.io/badge/AutoGen-supported-00A4EF)](https://github.com/microsoft/autogen)
+[![AutoGen](https://img.shields.io/badge/AutoGen-supported-00A4EF)](https://microsoft.github.io/autogen/stable/)
 [![Semantic Kernel](https://img.shields.io/badge/Semantic_Kernel-supported-7B68EE)](https://github.com/microsoft/semantic-kernel)
 [![Google ADK](https://img.shields.io/badge/Google_ADK-supported-4285F4?logo=google&logoColor=white)](https://github.com/google/adk-python)
 
@@ -137,7 +137,7 @@ runs at full breadth, regardless of scan scope.
 **Pub/sub messaging** — a publish-style distribution method paired with a per-agent subscribe/watch filter, often split across multiple files.
 
 [![MetaGPT](https://img.shields.io/badge/MetaGPT-supported-000000)](https://github.com/FoundationAgents/MetaGPT)
-[![AutoGen](https://img.shields.io/badge/AutoGen-supported-00A4EF)](https://github.com/microsoft/autogen)
+[![AutoGen](https://img.shields.io/badge/AutoGen-supported-00A4EF)](https://microsoft.github.io/autogen/stable/)
 [![open-agent-sdk](https://img.shields.io/badge/open--agent--sdk-supported-2E2E2E)](https://github.com/codeany-ai/open-agent-sdk-typescript)
 
 ---

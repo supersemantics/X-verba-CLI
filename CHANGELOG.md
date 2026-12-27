@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+Four README badges (C#, Perplexity, OpenRouter, AutoGen) now open current documentation instead of deleted or archived repositories. No code changes.
+
 ## 0.8.2
 
 **Before:** the MIT License.
