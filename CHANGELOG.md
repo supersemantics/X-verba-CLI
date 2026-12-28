@@ -1,8 +1,37 @@
 # Changelog
 
-## Unreleased
+## 0.9.0
 
-Four README badges (C#, Perplexity, OpenRouter, AutoGen) now open current documentation instead of deleted or archived repositories. No code changes.
+One command, one report, the same as on the [Free Scan website](https://scan.supersemantics.org). **This release removes commands. If you use `qa`, or read the output of the old `scan`, stay on 0.8.2 until you've changed over:** `pip install "x-verba==0.8.2"`.
+
+**Before:** `x-verba scan` printed a Gamma score and a list of governance terms. You had to learn the terms before you could tell what your agent was able to do.
+
+**After:** `x-verba scan ./my-agent` says it in plain words, in four parts:
+
+1. **Overview:** what the agent is built with, which AI model it uses, how many actions we found, and how many look like they change something.
+2. **What we found in the code:** each action with its file and line, what the code shows, and the kind of check we recognised in front of it. It also shows whether each AI call decides something or only writes text.
+3. **How to fix it:** the questions your team needs to answer, then a first check to copy, written for your framework, with links to VSL-Core and the matching VSL adapter.
+4. **See VSL work:** one refund agent with and without VSL, saved from a real run.
+
+The report never says a check is missing. When it doesn't recognise one, it asks "What stops this if the AI is wrong?", because many teams build their own checks and the scan can't see all of them.
+
+- **Reads:** Python agents built with LangGraph, LangChain, OpenAI Agents SDK and CrewAI.
+- **Writes:** Markdown, JSON, YAML and TOML (`--format`, `-o`). A report saved as JSON can be written again in another format without a new scan.
+- An action counts as "Only reads" only when nothing in its own code suggests otherwise, however safe its name sounds. If we can't tell, it goes under "You decide".
+- It says what it didn't read: notebooks, other languages, folders named `build`, `dist` or `env`, and files it couldn't open, each with the reason.
+- Guardrails around the whole agent (OpenAI's `input_guardrails` and `output_guardrails`, CrewAI's task `guardrail`) are mentioned in a note. They aren't counted as a check in front of an action, because they don't look at each action.
+- Test files are left out unless you add `--include-tests`.
+- Nothing is written into the project it reads, and the project's code is never run.
+
+**Removed:**
+
+- The Gamma score, the drift classes, and the engine behind them.
+- `qa`, which compared Gamma scores, and `forensics`, `prompt` and `compile`, which were never built.
+- The old options of `scan`, and the `.verba/` folder it wrote.
+- Reading JavaScript, TypeScript, Go, Rust and C#. The new report can't read these yet.
+- The sample reports in `evidence/`, and the `rich` dependency.
+
+The README is rewritten to match, and the tests now run on GitHub for every change.
 
 ## 0.8.2
 
