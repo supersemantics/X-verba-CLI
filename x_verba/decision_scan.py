@@ -717,6 +717,10 @@ class Effects:
         local = set(module.assigns.get(function.node, {}))
         reach = params | {n for n, v in module.assigns.get(function.node, {}).items() if any(isinstance(x, ast.Name) and x.id in params for x in ast.walk(v))}
         top = module.assigns.get(None, {})
+        same: set[str] = set()  # `state = context.context.state`: a short name for something that was handed in
+        for _ in range(2):
+            same |= {n for n, v in module.assigns.get(function.node, {}).items()
+                     if isinstance(v, ast.Attribute) and (root_name(v) in params | same or (root_name(v) in top and root_name(v) not in local))}
         for node in own_nodes(function.node):
             if isinstance(node, ast.Call):
                 effect = self.call(module, node, params)
@@ -748,7 +752,7 @@ class Effects:
                     if not isinstance(target, (ast.Attribute, ast.Subscript)):
                         continue
                     root = root_name(target)
-                    if (root in params or (root in top and root not in local)) and root not in {"cls"}:
+                    if (root in params or root in same or (root in top and root not in local)) and root not in {"cls"}:
                         found.append(Effect("state", f"sets `{written(target)[:60]}`", node.lineno, strong=False))
         return found
 
@@ -799,6 +803,9 @@ class Effects:
             if SQL_WRITE.match(sql):
                 return Effect("sql", f"SQL {sql.split()[0].upper()}", line)
             if not SQL_READ.match(sql) and root_name(first) in params:
+                asked = set(words(root_name(first)))
+                if asked & {"command", "commands", "cmd", "script", "code"} or set(words(owner)) & {"sandbox", "shell", "terminal", "container", "ssh", "backend"}:
+                    return Effect("process_any", "runs a command", line)
                 return Effect("sql_any", "runs whatever SQL it is given", line)
             if not sql and (words(owner)[-1:] or [""])[0] in {"cursor", "cur", "conn", "connection", "db", "session", "engine", "database"}:
                 return Effect("sql_unseen", "runs SQL we couldn't read", line, strong=False)
@@ -1545,6 +1552,13 @@ class DecisionScan:
 
     # ---- LangGraph -------------------------------------------------------------------------
 
+    def _given(self, module: Module, node: Optional[ast.expr]) -> bool:
+        """Whether a setting holds anything. Templates often ship with `interrupt_before=[]`, which pauses nothing."""
+        value, _ = self.repo.value(module, node)
+        if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+            return bool(value.elts)
+        return value is not None and not (isinstance(value, ast.Constant) and not value.value)
+
     def _interrupts(self, module: Module, call: ast.Call, tools: list[Action], whole_node: set[str]) -> None:
         names = {self.repo.string(home, item) for item, home in self.repo.items(module, keyword(call, "interrupt_before"))}
         if names & whole_node:
@@ -1669,9 +1683,9 @@ class DecisionScan:
         stops = [{self.repo.string(h, i) for i, h in self.repo.items(module, keyword(c, "interrupt_before"))} for c in graph["compile"]]
         paused = set.intersection(*stops) if stops else set()
         for compiled, names in zip(graph["compile"], stops):
-            if keyword(compiled, "interrupt_before") is not None:
+            if self._given(module, keyword(compiled, "interrupt_before")):
                 self.pauses[f"{module.path}:{compiled.lineno}"] = bool(names) and names <= set(nodes)
-            if keyword(compiled, "interrupt_after") is not None:
+            if self._given(module, keyword(compiled, "interrupt_after")):
                 self.pauses[f"{module.path}:{compiled.lineno}"] = False
         some_paused = (set.union(*stops) if stops else set()) - paused  # started once with the pause and once without
         # A gate counts for a step only if every way of reaching that step passes it.

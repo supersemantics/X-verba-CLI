@@ -54,7 +54,7 @@ Test files are left out. Add `--include-tests` to read them too.
 
 ## What it can read
 
-You don't need VSL to run a scan. A **VSL adapter** adds checks inside the framework you already use.
+You don't need VSL to run a scan. Adding checks is a separate step: each link in the last column opens the setup guide for that framework.
 
 | Framework | `x-verba scan` | Add checks with |
 |---|---|---|
