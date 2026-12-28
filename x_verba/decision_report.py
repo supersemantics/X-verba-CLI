@@ -167,8 +167,8 @@ def _questions(actions: list["Action"], scan: "DecisionScan") -> list[dict[str, 
 
 
 ADAPTERS = {
-    OPENAI: ("OpenAIAgentsAdapter", "vsl_openai_agents", "pip install git+https://github.com/supersemantics/vsl-openai-agents"),
-    CREWAI: ("CrewAIAdapter", "vsl_crewai", "pip install git+https://github.com/supersemantics/vsl-crewai"),
+    OPENAI: ("OpenAIAgentsAdapter", "vsl_openai_agents", "pip install vsl-openai-agents"),
+    CREWAI: ("CrewAIAdapter", "vsl_crewai", "pip install vsl-crewai"),
     LANGCHAIN: ("LangChainAdapter", "vsl_langchain", "pip install vsl-langchain"),
     LANGGRAPH: ("LangGraphAdapter", "vsl_langgraph", "pip install vsl-langgraph"),
 }
