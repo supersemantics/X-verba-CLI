@@ -54,19 +54,19 @@ Test files are left out. Add `--include-tests` to read them too.
 
 ## What it can read
 
-You don't need VSL to run a scan. Adding checks is a separate step: each link in the last column opens the setup guide for that framework.
+You don't need VSL to run a scan. Adding checks is a separate step: each link in the last column opens the setup guide for that framework. VSL already works with the ones marked "Not yet"; it's only the scan that can't read them.
 
 | Framework | `x-verba scan` | Add checks with |
 |---|---|---|
-| LangGraph | Python | [VSL-Langgraph](https://github.com/supersemantics/VSL-Langgraph) |
-| LangChain | Python | [VSL-LangChain](https://github.com/supersemantics/VSL-LangChain) |
-| OpenAI Agents SDK | Python | [vsl-openai-agents](https://github.com/supersemantics/vsl-openai-agents) |
-| CrewAI | Python | [vsl-crewai](https://github.com/supersemantics/vsl-crewai) |
-| Google ADK | Not yet | [vsl-google-adk](https://github.com/supersemantics/vsl-google-adk) |
+| LangGraph | Python | [Python](https://github.com/supersemantics/VSL-Langgraph), [TypeScript](https://github.com/supersemantics/VSL-Langgraphjs) |
+| LangChain | Python | [Python](https://github.com/supersemantics/VSL-LangChain) |
+| OpenAI Agents SDK | Python | [Python](https://github.com/supersemantics/vsl-openai-agents) |
+| CrewAI | Python | [Python](https://github.com/supersemantics/vsl-crewai) |
+| Google ADK | Not yet | [Python](https://github.com/supersemantics/vsl-google-adk) |
 | Microsoft Agent Framework | Not yet | [Python](https://github.com/supersemantics/VSL-Microsoft-agent-framework), [.NET](https://github.com/supersemantics/VSL-Microsoft-agent-framework.NET) |
-| Microsoft Agent Governance Toolkit | Not yet | [VSL-agent-governance-toolkit](https://github.com/supersemantics/VSL-agent-governance-toolkit) |
+| Microsoft Agent Governance Toolkit | Not yet | [Python](https://github.com/supersemantics/VSL-agent-governance-toolkit) |
 | AWS Strands | Not yet | [Python](https://github.com/supersemantics/vsl-strands), [TypeScript](https://github.com/supersemantics/vsl-strandsjs) |
-| AWS AgentCore | Not yet | [Python](https://github.com/supersemantics/vsl-agentcore), [TypeScript](https://github.com/supersemantics/vsl-agentcorejs) |
+| AWS Bedrock AgentCore | Not yet | [Python](https://github.com/supersemantics/vsl-agentcore), [TypeScript](https://github.com/supersemantics/vsl-agentcorejs) |
 
 ## Checks it recognises
 

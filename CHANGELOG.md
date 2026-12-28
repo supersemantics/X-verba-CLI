@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.2: simpler install lines
+
+- The first check to copy now installs the OpenAI Agents SDK and CrewAI packages from PyPI: `pip install vsl-openai-agents` and `pip install vsl-crewai`. Before, both were installed from GitHub.
+- The README links the LangGraph TypeScript guide, and says that VSL already works with the frameworks the scan can't read yet.
+
+What a scan finds, and the report format, are unchanged.
+
 ## 0.9.1: three wrong readings corrected
 
 - **An empty pause is not a pause.** Templates often ship with `interrupt_before=[]`. The report said such a project pauses for a person. It no longer does.
