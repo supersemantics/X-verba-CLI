@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.1: three wrong readings corrected
+
+- **An empty pause is not a pause.** Templates often ship with `interrupt_before=[]`. The report said such a project pauses for a person. It no longer does.
+- **Changes made through a shorter name are seen.** With `state = context.context.state`, setting `state.seat_number` is a change, and a check before it is shown too. Before, the report asked you to decide and said it recognised no check.
+- **Running a command is no longer called SQL.** `sandbox.execute(command)` now reads "runs a command".
+- **Clearer links.** "VSL adapter for LangGraph" is now "Add checks to LangGraph", and says it opens a setup guide.
+
+The report format is unchanged.
+
 ## 0.9.0
 
 One command, one report, the same as on the [Free Scan website](https://scan.supersemantics.org). **This release removes commands. If you use `qa`, or read the output of the old `scan`, stay on 0.8.2 until you've changed over:** `pip install "x-verba==0.8.2"`.

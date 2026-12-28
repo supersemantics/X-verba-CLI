@@ -295,7 +295,7 @@ def build_report(scan: "DecisionScan") -> dict[str, Any]:
         notes.append(f"{_many(len(scan.repo.unreadable), 'file')} couldn't be read, so a tool there would be missed: "
                      f"{', '.join(f'`{p}` ({why})' for p, why in list(scan.repo.unreadable.items())[:3])}.")
     links = [{"name": "VSL-Core", "url": CORE, "what": "The rules, gates and records. Free and open source."}]
-    links += [{"name": f"VSL adapter for {f}", "url": GITHUB + ADAPTER_REPOS[f], "what": f"Puts VSL-Core in front of {f} actions."}
+    links += [{"name": f"Add checks to {f}", "url": GITHUB + ADAPTER_REPOS[f], "what": "The setup guide for checking an action before your agent takes it."}
               for f in [*scan.frameworks, *scan.not_yet] if f in ADAPTER_REPOS]
     fix: dict[str, Any] = {"decide_first": _questions(actions, scan), "links": links, "contact": CONTACT}
     likely = [a for a in actions if a.group == "you_decide" and a.why.startswith("its name suggests")]

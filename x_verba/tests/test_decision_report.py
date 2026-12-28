@@ -93,7 +93,7 @@ def test_an_unchecked_refund_is_found_in_every_framework(scan, code, framework):
     assert matter(report) == ["issue_refund"] and seen(report) == "not_recognised"
     assert report["overview"]["question"] == "Do you know what has to be true before it runs?"
     ast.parse(report["how_to_fix"]["first_check"]["example"])
-    assert report["how_to_fix"]["links"][1]["name"] == f"VSL adapter for {framework}"
+    assert report["how_to_fix"]["links"][1]["name"] == f"Add checks to {framework}"
 
 
 def test_every_tool_is_listed_under_one_group(scan):
@@ -265,7 +265,7 @@ def test_the_report_has_its_parts_in_order(scan):
     text = render(scan(OPENAI), "md")
     order = ["## 1. Overview", "**Built with OpenAI Agents SDK. We found at least 2 tools", "**Do you know what has to be true before it runs?**", "## 2. What we found in the code",
              "### The ones that matter", "### Only reads", "there may still be one: many teams build their own", "## 3. How to fix it", "### Decide these first",
-             "### Then add your first check", "https://github.com/supersemantics/VSL-Core", "[VSL adapter for OpenAI Agents SDK](https://github.com/supersemantics/vsl-openai-agents)", "## 4. See VSL work", "## Help us make this better", "hello@supersemantics.org"]
+             "### Then add your first check", "https://github.com/supersemantics/VSL-Core", "[Add checks to OpenAI Agents SDK](https://github.com/supersemantics/vsl-openai-agents)", "## 4. See VSL work", "## Help us make this better", "hello@supersemantics.org"]
     assert [text.index(o) for o in order] == sorted(text.index(o) for o in order)
 
 
@@ -819,3 +819,52 @@ def test_the_website_and_the_file_use_the_same_words(scan):
 
 def test_google_adk_links_to_its_adapter(scan):
     assert any(link["url"].endswith("/vsl-google-adk") for link in scan("from google.adk.agents import Agent\n")["how_to_fix"]["links"])
+
+
+# ---- 0.9.1 ----------------------------------------------------------------------------------
+
+ONE_STEP = """import requests
+from langgraph.graph import StateGraph
+def pay(state): requests.put("https://bank.example", json=state)
+g = StateGraph(dict)
+g.add_node("pay", pay)
+g.add_edge("__start__", "pay")
+app = g.compile(SETTING)
+"""
+
+
+@pytest.mark.parametrize("setting, pauses", [
+    ("", False), ("interrupt_before=[]", False), ("interrupt_before=[], interrupt_after=[]", False), ("interrupt_after=None", False),
+    ("interrupt_before=['pay']", True), ("interrupt_after=['pay']", True), ("interrupt_before=chosen()", True),
+])
+def test_an_empty_pause_is_not_a_pause(scan, setting, pauses):
+    report = scan(ONE_STEP.replace("SETTING", setting))
+    said = point(report, "pay")["check"]["kind"]
+    assert (said in {"person_approves", "cannot_match"}) == pauses and report["overview"]["pauses_we_could_not_match"] == (pauses and "before=['pay']" not in setting)
+
+
+def test_a_change_through_a_shorter_name_is_seen_with_the_check_before_it(scan):
+    code = """from agents import Agent, function_tool
+SEATS = {"1A"}
+@function_tool
+def update_seat(context, new_seat: str):
+    state = context.context.state
+    seat = new_seat.strip()
+    CHECK
+    state.seat_number = seat
+a = Agent(name="x", tools=[update_seat])
+"""
+    checked = point(scan(code.replace("CHECK", "if seat not in SEATS:\n        return 'no'")), "update_seat")
+    assert checked["group"] == "changes_something" and checked["check"]["kind"] == "own_rule"
+    assert point(scan(code.replace("CHECK", "pass")), "update_seat")["check"]["kind"] == "not_recognised"
+    copied = point(scan(code.replace("context.context.state", "dict(context.context.state)").replace("state.seat_number", "state['seat']").replace("update_seat", "get_seat").replace("CHECK", "pass")), "get_seat")
+    assert copied["group"] == "only_reads"  # a copy of its own
+
+
+@pytest.mark.parametrize("call, why", [
+    ("sandbox.execute(command)", "runs a command"), ("self_backend.execute(x)", "runs a command"), ("db.execute(query)", "runs whatever SQL it is given"), ("cursor.execute(x)", "runs whatever SQL it is given"),
+])
+def test_running_a_command_is_not_called_sql(scan, call, why):
+    given = call[call.index("(") + 1:-1]
+    found = point(scan(f"from langchain_core.tools import tool\n@tool\ndef execute({given}: str):\n    '''x'''\n    return {call}\n"), "execute")
+    assert found["group"] == "runs_code" and why in found["why"]
