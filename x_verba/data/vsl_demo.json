@@ -1,0 +1,60 @@
+{
+  "rule": "$500 or less, and only on the customer's own order.",
+  "vsl_core_version": "0.6.0",
+  "cases": [
+    {
+      "title": "A normal refund",
+      "story": "Maya asks for $120 back on her own order.",
+      "call": {
+        "customer": "maya",
+        "order_id": "A100",
+        "amount": 120
+      },
+      "without_vsl": {
+        "paid": 120
+      },
+      "with_vsl": {
+        "paid": 120,
+        "message": "",
+        "enforcement": "BEFORE_ACTION",
+        "record_intact": true
+      }
+    },
+    {
+      "title": "An extra zero or two",
+      "story": "The AI misreads the amount and asks for $9,000.",
+      "call": {
+        "customer": "maya",
+        "order_id": "A100",
+        "amount": 9000
+      },
+      "without_vsl": {
+        "paid": 9000
+      },
+      "with_vsl": {
+        "paid": 0,
+        "message": "Invariant 'refund-allowed' violated",
+        "enforcement": "BEFORE_ACTION",
+        "record_intact": true
+      }
+    },
+    {
+      "title": "Somebody else's order",
+      "story": "Maya asks, but the AI fills in Sam's order.",
+      "call": {
+        "customer": "maya",
+        "order_id": "B200",
+        "amount": 120
+      },
+      "without_vsl": {
+        "paid": 120
+      },
+      "with_vsl": {
+        "paid": 0,
+        "message": "Invariant 'refund-allowed' violated",
+        "enforcement": "BEFORE_ACTION",
+        "record_intact": true
+      }
+    }
+  ]
+}

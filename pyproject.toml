@@ -4,17 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "x-verba"
-version = "0.8.2"
-description = "Find the governance gaps in your code before your users do."
+dynamic = ["version"]
+description = "See what your AI agent can do, which checks are in front, and how to add one."
 readme = "README.md"
 license = "Apache-2.0"
 authors = [
   { name = "Super Semantics", email = "hello@supersemantics.org" }
 ]
 keywords = [
-  "governance", "ai-safety", "static-analysis",
-  "drift-detection", "policy-as-code", "verbanatomy",
-  "agent-governance", "decision-graph"
+  "ai-agents", "ai-safety", "static-analysis",
+  "agent-governance", "langgraph", "langchain",
+  "openai-agents", "crewai"
 ]
 classifiers = [
   "Development Status :: 3 - Alpha",
@@ -23,16 +23,14 @@ classifiers = [
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
   "Topic :: Software Development :: Quality Assurance",
   "Topic :: Security",
 ]
-# writer.py's `str | None` return annotations (PEP 604) are evaluated at
-# function-definition time and raise TypeError on 3.9, so 3.10 is the floor.
 requires-python = ">=3.10"
 dependencies = [
   "click>=8.0",
   "pyyaml>=6.0",
-  "rich>=13.0",
 ]
 
 [project.optional-dependencies]
@@ -50,20 +48,14 @@ Documentation = "https://github.com/supersemantics/X-verba-CLI#readme"
 Changelog = "https://github.com/supersemantics/X-verba-CLI/blob/main/CHANGELOG.md"
 
 [tool.setuptools]
-packages = ["x_verba", "x_verba.graph", "x_verba.tests"]
+packages = ["x_verba", "x_verba.tests"]
+
+[tool.setuptools.dynamic]
+version = { attr = "x_verba.__version__" }
 
 [tool.setuptools.package-data]
-x_verba = ["data/*.json", "data/*.md"]
+x_verba = ["data/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["."]
 python_files = ["test_*.py"]
-
-[tool.xverba]
-# Default configuration for x-verba scan.
-# Override any of these via CLI flags.
-context_profile = "ai-app"
-output_formats = ["yaml"]
-generate_test_matrix = true
-strict_ai_only = false
-
