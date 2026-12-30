@@ -90,14 +90,14 @@ def check_seen(action: "Action") -> dict[str, str]:
         if check.source == "vsl":
             return "vsl_gate" if check.complete or check.varies else ""
         if check.construct == "approval":
-            return "person_approves"
-        if check.construct in {"review", "loose", "partial"}:
-            return ""  # too late, not tied to this action, or skipped on some ways in
+            return "person_approves" if check.complete else ""  # with a way round it, nobody has to say yes
+        if check.construct in {"review", "loose"}:
+            return ""  # too late, or not tied to this action
         return "own_rule" if check.source == "own" and check.construct != "hook" else "framework_guardrail"
 
     order = ["person_approves", "vsl_gate", "framework_guardrail", "own_rule"]
     seen = sorted(((k, c) for c in action.checks if (k := kind(c))), key=lambda pair: (order.index(pair[0]), not pair[1].complete))
-    partial = next((c for c in action.checks if c.construct == "partial"), None)
+    partial = next((c for c in action.checks if c.construct == "approval" and not c.complete), None)
     if not seen and (loose := partial or next((c for c in action.checks if c.construct == "loose"), None)):
         return {"kind": "cannot_match", "note": loose.note}
     if not seen:
@@ -280,7 +280,7 @@ def _found(total: int, steps: bool) -> str:
     return "We found at least " + (f"{_many(total, 'action')} this agent can take" if steps else f"{_many(total, 'tool')} your AI can use")
 
 
-def _headline(frameworks: list[str], counts: dict[str, int], steps: bool, matter: int, recognised: int, unmatched: int, unread: int, not_yet: list[str]) -> str:
+def _headline(frameworks: list[str], counts: dict[str, int], steps: bool, matter: int, recognised: int, unmatched: int, unread: int, partly: int, not_yet: list[str]) -> str:
     built = f"Built with {_and(frameworks)}. " if frameworks else ""
     total = sum(counts.values())
     if not total and not_yet and not frameworks:
@@ -293,15 +293,19 @@ def _headline(frameworks: list[str], counts: dict[str, int], steps: bool, matter
         text += " This project pauses for a person, but we couldn't tell which actions that covers."
     elif recognised:
         text += " We recognised a check in front of " + ("the one that matters." if matter == 1 else f"{'all ' if recognised == matter else f'{recognised} of the '}{matter} that matter.")
-    if unread and not unmatched:
+    if partly and not unmatched:
+        text += " A person is asked before some of it, but not every time."
+    elif unread and not unmatched:
         text += " Something runs before each tool, but we couldn't read what it checks."
     return text
 
 
-def _ask(matter: int, recognised: int, unmatched: int, unread: int, you_decide: int) -> str:
+def _ask(matter: int, recognised: int, unmatched: int, unread: int, partly: int, you_decide: int) -> str:
     """The question to leave the reader with. We ask, because the code can't prove that a check is missing."""
     if unmatched:
         return "Do you know which ones?"
+    if partly:
+        return "Do you know when nobody is asked?"
     if unread and recognised + unread >= matter:
         return "Do you know what it checks?"
     if matter > recognised:
@@ -346,8 +350,9 @@ def build_report(scan: "DecisionScan") -> dict[str, Any]:
     matter = [a for a in actions if a.group in MATTERS]
     recognised = sum(check_seen(a)["kind"] not in {"not_recognised", "cannot_match"} for a in matter)
     unsure = [a for a in matter or actions if check_seen(a)["kind"] == "cannot_match"]
-    unread = sum(all(c.name != "interrupt" for c in a.checks) for a in unsure)  # something runs first, and we couldn't read it
-    unmatched = len(unsure) - unread  # it pauses for a person, and we couldn't tell for what
+    partly = sum(any(c.construct == "approval" for c in a.checks) for a in unsure)  # a person approves it, but there is a way round
+    unread = sum(all(c.name != "interrupt" and c.construct != "approval" for c in a.checks) for a in unsure)  # something runs first, and we couldn't read it
+    unmatched = len(unsure) - unread - partly  # it pauses for a person, and we couldn't tell for what
     notes = list(scan.notes)
     if scan.not_yet:
         notes.append(f"This version can't read {', '.join(scan.not_yet)} code yet, so that part is not in this report.")
@@ -379,8 +384,8 @@ def build_report(scan: "DecisionScan") -> dict[str, Any]:
         "project": {"name": scan.root.stem if scan.root.is_file() else scan.root.name, "frameworks": scan.frameworks, "language": _and(scan.languages) or "Python", "files_read": len(scan.repo.modules)},
         "overview": {
             "found": _found(len(actions), any(a.node_fn for a in actions)),
-            "headline": NOTHING_TO_READ if not scan.repo.modules and not scan.not_yet else _headline(scan.frameworks, counts, any(a.node_fn for a in actions), len(matter), recognised, unmatched, unread, scan.not_yet),
-            "question": _ask(len(matter), recognised, unmatched, unread, counts["you_decide"]),
+            "headline": NOTHING_TO_READ if not scan.repo.modules and not scan.not_yet else _headline(scan.frameworks, counts, any(a.node_fn for a in actions), len(matter), recognised, unmatched, unread, partly, scan.not_yet),
+            "question": _ask(len(matter), recognised, unmatched, unread, partly, counts["you_decide"]),
             "ai_models": find_models(scan),
             "actions": len(actions), **counts, "that_matter": len(matter), "that_matter_with_a_check_we_recognised": recognised, "pauses_we_could_not_match": unmatched > 0,
             "ai_calls": len(calls), "ai_calls_that_decide": sum(a.role == "decides" for a in calls),

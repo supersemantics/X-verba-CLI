@@ -1187,6 +1187,9 @@ CHAT_MODEL = re.compile(r"^(Chat[A-Z]\w*|AzureChat\w+|init_chat_model|LLM)$")
 MODEL_CALLS = {"invoke", "ainvoke", "stream", "astream", "batch", "abatch", "call", "acall"}
 MODEL_WRAPPERS = {"bind_tools", "with_structured_output", "bind", "with_config", "with_retry", "with_fallbacks"}
 ANSWERS = re.compile(r"approv|confirm|accept|reject|allow|den(y|ied)|\byes\b|proceed|decision|consent|authori[sz]", re.I)  # words of a yes or no, not of a request for data
+SAID_YES = re.compile(r"approved|confirmed|accepted|consented|authori[sz]ed", re.I)
+AUTOMATIC = re.compile(r"auto|skip|bypass|disable|without|\bno_|pre_?approved", re.I)
+FLAGS = re.compile(r"approv|confirm|accept|consent|authori[sz]|need|requir|should|must|enable|disable|auto|skip|bypass|flag|mode(?!l)|human|interactive|review|(?<!t)ask|(?-i:\b(is|has)(_|[A-Z]))", re.I)
 AGENT_BUILDERS = {"create_react_agent", "create_agent", "create_tool_calling_agent", "create_openai_tools_agent", "create_supervisor", "create_swarm", "create_deep_agent"}
 DEEP_TOOLS = {"write_todos", "ls", "read_file", "write_file", "edit_file", "glob", "grep", "execute", "task"}  # every deep agent has these
 
@@ -1217,6 +1220,7 @@ class DecisionScan:
         self.traced = False
         self.checkpointed = False
         self._loads: set[str] = set()
+        self._making: set[int] = set()  # functions whose tools are being looked up now
         self.adk_agents: dict[int, dict[str, Any]] = {}  # by the call that makes the agent
         self.adk_handovers: list[tuple[Action, Module, Any]] = []
         self.adk_callbacks: set[int] = set()
@@ -1566,6 +1570,11 @@ class DecisionScan:
             target = element.func if isinstance(element, ast.Call) else element
             function = self.repo.function(home, target, element)
             known = self.tools.get(id(function.node)) if function else self.tools.get(id(element))
+            if known is None and function is not None and isinstance(element, ast.Call) and dotted_name(target).split(".")[-1] != "as_tool":
+                made = self._made_tools(function, framework)
+                if made:
+                    found += made
+                    continue
             if known is None and isinstance(element, (ast.Name, ast.Attribute)):
                 value, where = self.repo.value(home, element)
                 if isinstance(value, ast.Call):
@@ -1603,6 +1612,18 @@ class DecisionScan:
             if known is not None:
                 found.append(known)
         return found
+
+    def _made_tools(self, maker: Function, framework: str) -> list[Action]:
+        """`tools=[make_refund(db)]`: the tools the project's own function returns."""
+        if id(maker.node) in self._making:
+            return []
+        self._making.add(id(maker.node))
+        try:
+            given = [n.value for n in own_nodes(maker.node) if isinstance(n, ast.Return) and n.value is not None]
+            known = {id(a) for a in self.tools.values()}
+            return [t for t in self._listed(maker.module, ast.List(elts=given, ctx=ast.Load()), framework, False) if id(t) in known]
+        finally:
+            self._making.discard(id(maker.node))
 
     def _outside(self, name: str, given: tuple[str, str, str], module: Module, line: int, framework: str) -> Action:
         known = next((a for a in self.actions if a.name == name and a.module is module and a.line == line), None)
@@ -1839,7 +1860,7 @@ class DecisionScan:
 
     def _loose_pauses(self) -> None:
         """If the project pauses for a person and we can't tell what that covers, never say there is no check."""
-        used = {c.where for a in self.actions for c in a.checks if c.construct in {"approval", "partial"}}
+        used = {c.where for a in self.actions for c in a.checks if c.construct == "approval"}
         for module in self.repo.modules:
             for node in module.nodes:
                 if isinstance(node, ast.Call) and self.repo.origin(module, node.func) in PAUSES:
@@ -2010,9 +2031,10 @@ class DecisionScan:
                 return True
         return False
 
-    def _pause_check(self, function: Optional[Function], pause: Optional[int], module: Module, line: int) -> Check:
+    def _pause_check(self, function: Optional[Function], pause: Optional[int], module: Module, line: int, leaving: bool = False, tool: bool = False) -> Check:
+        """`leaving`: whether the run goes on when this function returns before its pause. A tool that returns early hasn't acted."""
         where = f"{module.path}:{pause or line}"
-        if pause and function is not None and self._sometimes(function, pause):
+        if pause and function is not None and self._sometimes(function, pause, leaving, tool):
             return Check("framework", "approval", "interrupt", where, complete=False, note="The run pauses for a person only in some cases")
         return Check("framework", "approval", "interrupt", where, note="The run pauses for a person first")
 
@@ -2033,7 +2055,7 @@ class DecisionScan:
                 named |= {text for p in parts if p is not None and (text := self.repo.string(home, p))}
         turned = any(isinstance(n, (ast.Not, ast.NotEq, ast.NotIn)) for t in picked for n in ast.walk(t))
         if tool.name in named and not turned:
-            return [check]
+            return [replace(check, complete=True, note="The run pauses for a person first")]
         if named and not turned and any(a.type == "tool_call" and a.name in named for a in self.actions):
             return []
         return [Check("framework", "loose", "interrupt", check.where, complete=False,
@@ -2071,17 +2093,72 @@ class DecisionScan:
                     return False
         return True
 
-    def _sometimes(self, function: Function, line: int) -> bool:
-        """Whether the pause sits behind an `if`, or after an early way out that depends on a value."""
+    def _sometimes(self, function: Function, line: int, leaving: bool, tool: bool) -> bool:
+        """Whether the code can get past the pause without asking: the pause sits behind an `if`, or comes after an early way out."""
+        def pauses(parts: list[Any]) -> bool:
+            return any(isinstance(n, ast.Call) and n.lineno == line and self.repo.origin(function.module, n.func) in PAUSES for part in parts for n in ast.walk(part))
+
         for node in own_nodes(function.node):
-            if not isinstance(node, ast.If):
-                continue
-            inside = any(getattr(n, "lineno", 0) == line for part in [*node.body, *node.orelse] for n in ast.walk(part))
-            if inside:
+            if isinstance(node, (ast.If, ast.IfExp)):
+                body, other = ([node.body], [node.orelse]) if isinstance(node, ast.IfExp) else (node.body, node.orelse)
+                if pauses(body):
+                    skipped = False
+                elif pauses(other) or (leaving and isinstance(node, ast.If) and node.lineno < line and self._goes_on(node.body)):
+                    skipped = True
+                else:
+                    continue
+                if not self._nothing_to_ask(function, node.test, skipped, tool):
+                    return True
+            elif isinstance(node, ast.BoolOp) and pauses(node.values[1:]):  # needs_ok and interrupt(...)
+                if not self._nothing_to_ask(function, node.values[0], isinstance(node.op, ast.Or), tool):
+                    return True
+        return False
+
+    @staticmethod
+    def _goes_on(body: list[ast.stmt]) -> bool:
+        """Whether these lines leave the step while the run goes on. `return Command(goto=END)` stops it."""
+        ends = lambda n: n.value is not None and any(isinstance(c, ast.keyword) and c.arg == "goto" and (dotted_name(c.value) == "END" or text_of(c.value) == "__end__") for c in ast.walk(n.value))
+        return any(isinstance(n, ast.Return) and not ends(n) for part in body for n in ast.walk(part))
+
+    def _nothing_to_ask(self, function: Function, test: ast.AST, holds: bool, tool: bool) -> bool:
+        """Whether the pause is only skipped when there is nothing to approve (`if not draft`), or a person already said yes (`if state["approved"]`).
+
+        `holds`: whether `test` is true or false when the pause is skipped. A `tool` that couldn't find the order has nothing to act on either."""
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            return self._nothing_to_ask(function, test.operand, not holds, tool)
+        if isinstance(test, ast.BoolOp):
+            each = any if isinstance(test.op, ast.And) == holds else all
+            return each(self._nothing_to_ask(function, part, holds, tool) for part in test.values)
+        if isinstance(test, ast.Compare):
+            if len(test.ops) != 1 or not self._only_presence(test) or isinstance(test.left, ast.Constant):
+                return False
+            against, turned = test.comparators[0].value, isinstance(test.ops[0], (ast.NotEq, ast.IsNot, ast.Gt))
+            if against is True:
+                return self._nothing_to_ask(function, test.left, holds != turned, tool)
+            return self._nothing_to_ask(function, test.left, holds == turned, tool)
+        name = written(test)
+        if FLAGS.search(name):  # a setting, not something to approve
+            return holds and bool(SAID_YES.search(name)) and not AUTOMATIC.search(name)
+        return not holds and (tool or self._comes_in(function, test))
+
+    def _comes_in(self, function: Function, node: Optional[ast.AST], hops: int = 6) -> bool:
+        """Whether a value is part of what the step was given: `state["draft"]`, `last.tool_calls`. Something the code worked out for itself isn't."""
+        if node is None or not hops:
+            return False
+        if isinstance(node, ast.Name):
+            given = function.node.args
+            if node.id in {a.arg for a in [*given.posonlyargs, *given.args, *given.kwonlyargs]}:
                 return True
-            leaves = any(isinstance(n, ast.Return) for part in node.body for n in ast.walk(part))
-            if leaves and node.lineno < line and any(isinstance(n, ast.Compare) and not self._only_presence(n) for n in ast.walk(node.test)):
-                return True
+            return self._comes_in(function, function.module.assigns.get(function.node, {}).get(node.id), hops - 1)
+        if isinstance(node, (ast.Attribute, ast.Subscript)):
+            return self._comes_in(function, node.value, hops - 1)
+        if isinstance(node, ast.Call):
+            if dotted_name(node.func) in {"len", "isinstance", "getattr", "hasattr", "bool", "list", "cast"} and node.args:
+                return self._comes_in(function, node.args[-1 if dotted_name(node.func) == "cast" else 0], hops - 1)
+            return isinstance(node.func, ast.Attribute) and self._comes_in(function, node.func.value, hops - 1)
+        if isinstance(node, (ast.BoolOp, ast.IfExp)):  # state.draft || ""
+            parts = node.values if isinstance(node, ast.BoolOp) else [node.body, node.orelse]
+            return all(isinstance(p, (ast.Constant, ast.List, ast.Dict)) or self._comes_in(function, p, hops - 1) for p in parts)
         return False
 
     def _find_graphs(self, module: Module) -> None:
@@ -2181,9 +2258,9 @@ class DecisionScan:
                             carried.update({f"{c.construct}:{c.name}": c for c in nodes[source]["gates"]})
                         pause = self._pauses(nodes[source]["fn"])
                         if pause or source in paused:
-                            check = self._pause_check(nodes[source]["fn"], pause if source not in paused else None, module, nodes[source]["line"])
+                            check = self._pause_check(nodes[source]["fn"], pause if source not in paused else None, module, nodes[source]["line"], leaving=True)
                             carried["pause"] = check if check.complete else replace(
-                                check, construct="partial", note="The run pauses for a person only in some cases, so it may get here without one")
+                                check, note="The run pauses for a person only in some cases, so it may get here without one")
                         if GUARD_WORDS & set(words(source)) and not nodes[source]["gates"] and len({t for s, t, _ in edges if s == source}) > 1:
                             carried["guard:" + source] = Check("own", "helper", "", f"{module.path}:{nodes[source]['line']}", complete=False,
                                                                note=f"Your graph runs `{source}` first. We couldn't read its rules")
@@ -2583,7 +2660,7 @@ class DecisionScan:
         if action.effect != "changes":  # a pretend refund that waits for a yes still waits for a yes
             pause = self._pauses(function)
             if pause and action.effect != "asks" and (not action.node_fn or action.why.startswith("calls ")) and self._listens(function, pause):
-                action.checks.append(self._pause_check(function, pause, module, pause))
+                action.checks.append(self._pause_check(function, pause, module, pause, leaving=True, tool=not action.node_fn))
             return
         effects = [e for e in self.effects.of(function) if e.direct]
         call = self._acting_call(action)

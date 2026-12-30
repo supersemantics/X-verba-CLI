@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.11.1: "A person approves" means every time
+
+**Before:** the report could say "A person approves" although the agent had a way to get there without asking anyone.
+
+**After:** it says so only when we saw no way round the person. Otherwise it says "Can't tell" and gives the reason, for Python and TypeScript:
+
+- The pause is only for some cases, such as `if amount > 100`, or a setting switches it off, such as `if not AUTO_APPROVE`.
+- The step before it can skip the pause, for example when someone is already signed in.
+- The same tool is also given to an agent without an approval, or the same graph is also started without the pause.
+
+Skipping the pause because there is nothing to approve, or because a person already said yes, still counts as approved.
+
+Also:
+
+- **Tools made by your own function are matched to their agent,** such as `tools=[make_refund(db)]`. Before, an approval for them could be missed.
+- The overview says when a person is asked before some of it, but not every time.
+
+The report format is unchanged. 0.11.0 was not released on PyPI: its changes, listed below, arrive with this version.
+
 ## 0.11.0: reads TypeScript
 
 **Before:** for an agent written in TypeScript or JavaScript, the report could only count the files.

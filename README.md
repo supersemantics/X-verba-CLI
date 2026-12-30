@@ -77,7 +77,7 @@ You don't need VSL to run a scan. Adding checks is a separate step: each link in
 | **Framework guardrail** | A guardrail from the framework runs first |
 | **VSL gate** | A rule written with [VSL-Core](https://github.com/supersemantics/VSL-Core) runs first |
 | **Its own code** | The action's own code tests something before it goes ahead |
-| **Can't tell** | Something runs first or waits for a person, but we can't tell what it checks or whether it covers this action |
+| **Can't tell** | Something runs first or waits for a person, but we can't tell what it checks, whether it covers this action, or it doesn't happen every time |
 | **We didn't recognise one** | There may still be one. Many teams build their own |
 
 The report names the kind of check. It doesn't grade it.
