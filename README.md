@@ -73,11 +73,11 @@ You don't need VSL to run a scan. Adding checks is a separate step: each link in
 
 | In the report | What it means |
 |---|---|
-| **A person approves** | The framework pauses until someone says yes |
+| **Pauses for a person** | We saw a pause before this action, and nothing that skips it. Ask your team if it can be skipped |
 | **Framework guardrail** | A guardrail from the framework runs first |
 | **VSL gate** | A rule written with [VSL-Core](https://github.com/supersemantics/VSL-Core) runs first |
 | **Its own code** | The action's own code tests something before it goes ahead |
-| **Can't tell** | Something runs first or waits for a person, but we can't tell what it checks, whether it covers this action, or it doesn't happen every time |
+| **Can't tell** | Something runs first or waits for a person, but we can't tell what it checks or if it covers this action, or we saw a setting or other code that can skip it |
 | **We didn't recognise one** | There may still be one. Many teams build their own |
 
 The report names the kind of check. It doesn't grade it.

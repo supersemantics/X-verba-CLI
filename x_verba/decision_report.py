@@ -43,7 +43,7 @@ GROUPS = {  # group -> (one, many, title)
 }
 MATTERS = ("changes_something", "runs_code")
 CHECKS = {
-    "person_approves": "A person approves", "framework_guardrail": "Framework guardrail", "vsl_gate": "VSL gate",
+    "person_approves": "Pauses for a person", "framework_guardrail": "Framework guardrail", "vsl_gate": "VSL gate",
     "own_rule": "Its own code", "cannot_match": "Can't tell", "not_recognised": "We didn't recognise one",
 }
 LIMITS = ("We read the code; we didn't run it, so we can miss things or get one wrong. We show checks we recognised, not whether they are good enough. "
@@ -84,13 +84,17 @@ def plain_name(action: "Action") -> str:
     return " ".join(parts).capitalize()
 
 
+def _also(note: str, more: str) -> str:
+    return f"{note}{' Also' if note[-1] in '?.' else '; also'}: {more}" if note else f"Also: {more}"
+
+
 def check_seen(action: "Action") -> dict[str, str]:
     """The kind of check in front of an action. A pattern we recognised, never a verdict on it."""
     def kind(check: Any) -> str:
         if check.source == "vsl":
             return "vsl_gate" if check.complete or check.varies else ""
         if check.construct == "approval":
-            return "person_approves" if check.complete else ""  # with a way round it, nobody has to say yes
+            return "person_approves" if check.complete else ""  # we saw a way round it: the note says so
         if check.construct in {"review", "loose"}:
             return ""  # too late, or not tied to this action
         return "own_rule" if check.source == "own" and check.construct != "hook" else "framework_guardrail"
@@ -109,9 +113,9 @@ def check_seen(action: "Action") -> dict[str, str]:
         note = ", ".join(rules)
     others = list(dict.fromkeys(CHECKS[k] for k, _ in seen if k != found))
     if others:
-        note += ("; also: " if note else "Also: ") + ", ".join(o[0].lower() + o[1:] if not o.startswith("VSL") else o for o in others)
+        note = _also(note, ", ".join(o[0].lower() + o[1:] if not o.startswith("VSL") else o for o in others))
     if partial and found != "person_approves":
-        note += ("; also: " if note else "Also: ") + partial.note[0].lower() + partial.note[1:]
+        note = _also(note, partial.note[0].lower() + partial.note[1:])
     return {"kind": found, "note": note}
 
 
@@ -294,7 +298,7 @@ def _headline(frameworks: list[str], counts: dict[str, int], steps: bool, matter
     elif recognised:
         text += " We recognised a check in front of " + ("the one that matters." if matter == 1 else f"{'all ' if recognised == matter else f'{recognised} of the '}{matter} that matter.")
     if partly and not unmatched:
-        text += " A person is asked before some of it, but not every time."
+        text += " We saw a pause before some of it, and code that can skip it."
     elif unread and not unmatched:
         text += " Something runs before each tool, but we couldn't read what it checks."
     return text

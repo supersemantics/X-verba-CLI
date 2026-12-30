@@ -540,8 +540,8 @@ const remove = tool(async ({ id }) => db.records.delete({ where: { id } }), { na
 export const app = makeAgent({ llm, tools: [remove], middleware: [humanInTheLoopMiddleware({ interruptOn: { delete_record: %s } })] });"""
     passes_on = ", ...(middleware ? { middleware } : {})"
     check = lambda *parts: point(scan(code % parts), "delete_record")["check"]
-    assert check(passes_on, "true") == {"kind": "person_approves", "note": "A person approves each one"}
-    assert check(passes_on, "{ when: () => isLarge() }")["note"] == "A person approves when your rule asks for it"
+    assert check(passes_on, "true") == {"kind": "person_approves", "note": "We saw a pause before this. Can it be skipped?"}
+    assert check(passes_on, "{ when: () => isLarge() }")["note"].startswith("We saw a pause before this, when your own rule asks for it")
     assert check("", "true")["kind"] != "person_approves"  # the helper drops the middleware
 
 
@@ -580,4 +580,4 @@ export const build = ({ model, db }) => createAgent({ model, tools: [createSaveT
                   {"save.ts": """import { tool } from "langchain";
 export const SAVE = "save_application";
 export function createSaveTool(db) { return tool((app) => db.applications.create({ data: app }), { name: SAVE, schema: Application }); }"""})
-    assert point(report, "save_application")["check"] == {"kind": "person_approves", "note": "A person approves each one"}
+    assert point(report, "save_application")["check"] == {"kind": "person_approves", "note": "We saw a pause before this. Can it be skipped?"}

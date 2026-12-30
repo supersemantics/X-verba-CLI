@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.11.2: "Pauses for a person"
+
+**Before:** the report said "A person approves". That is a promise, and reading code can't prove it.
+
+**After:** it says what we saw, then asks: "**Pauses for a person.** We saw a pause before this. Can it be skipped?" The other notes work the same way, such as "We saw a pause before this, and a setting that can switch it off. Is it on?"
+
+Also, for Python and TypeScript:
+
+- **A pause that a setting can switch off is "Can't tell".** The scan now follows the `if`s, for example a list of steps to pause before that is only filled `if mode == "full"`, or `middleware=[approval] if ASK else []`.
+- **Settings kept in a variable are read,** such as `humanInTheLoopMiddleware(config)`, `graph.compile(options)` and `**options`.
+- **More routes are followed:** a route that fills a list of `Send(...)` first, or puts the next step's name in a variable. Before, a pause before that route could be missed.
+- **A graph can be compiled away from its steps,** in another function or another file. Before, a pause given there was missed. If the same graph is also started without the pause, the report says "Can't tell".
+- **A pause given for one run,** such as `graph.invoke(question, interrupt_before=[...])`, now gets a note. Before, it was silent.
+- **`interrupt_after` is read.** The step after it shows the pause. The step itself gets a note that the pause comes once it has run.
+- A TypeScript step that stops itself first, with `throw new NodeInterrupt(...)`, shows its own pause.
+
+The report format is unchanged: the check's `kind` is still `person_approves`, and only its words are new. 0.11.0 and 0.11.1 were not released on PyPI: their changes, listed below, arrive with this version.
+
 ## 0.11.1: "A person approves" means every time
 
 **Before:** the report could say "A person approves" although the agent had a way to get there without asking anyone.
@@ -17,7 +35,7 @@ Also:
 - **Tools made by your own function are matched to their agent,** such as `tools=[make_refund(db)]`. Before, an approval for them could be missed.
 - The overview says when a person is asked before some of it, but not every time.
 
-The report format is unchanged. 0.11.0 was not released on PyPI: its changes, listed below, arrive with this version.
+The report format is unchanged. This version was not released on PyPI.
 
 ## 0.11.0: reads TypeScript
 

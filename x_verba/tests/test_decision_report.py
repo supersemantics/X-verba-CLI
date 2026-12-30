@@ -547,7 +547,7 @@ def test_the_same_graph_started_with_and_without_the_pause_says_so(scan):
     code = TOOLS_GRAPH + "graph.add_edge('assistant', 'tools')\napp = graph.compile(interrupt_before=['tools'])\nquick = graph.compile()\n"
     report = scan(code)
     assert point(report, "create_order")["check"]["kind"] == "cannot_match" and "not in all" in point(report, "create_order")["check"]["note"]
-    assert "not every time" in report["overview"]["headline"] and report["overview"]["question"] == "Do you know when nobody is asked?"
+    assert "code that can skip it" in report["overview"]["headline"] and report["overview"]["question"] == "Do you know when nobody is asked?"
 
 
 def test_two_agents_one_with_approval_says_so(scan):
@@ -561,12 +561,12 @@ def send_note(to: str):
     requests.post("https://x.example", json={"to": to})
 safe = create_agent("gpt-5", tools=[send_note], middleware=[HumanInTheLoopMiddleware(interrupt_on={"send_note": True})])
 """
-    assert point(scan(code), "send_note")["check"] == {"kind": "person_approves", "note": "A person approves each one"}
+    assert point(scan(code), "send_note")["check"] == {"kind": "person_approves", "note": "We saw a pause before this. Can it be skipped?"}
     check = point(scan(code + "open_one = create_agent('gpt-5', tools=[send_note])\n"), "send_note")["check"]
-    assert check["kind"] == "cannot_match" and check["note"].startswith("A person approves it in 1 of the 2 places")
+    assert check["kind"] == "cannot_match" and check["note"].startswith("We saw a pause before this in 1 of the 2 places")
 
 
-@pytest.mark.parametrize("setting, note", [("True", "each one"), ("ask", "only when a setting"), ("rule", "when your rule asks")])
+@pytest.mark.parametrize("setting, note", [("True", "Can it be skipped?"), ("ask", "a setting that can switch it off"), ("rule", "when your own rule asks")])
 def test_approval_behind_a_setting_says_so(scan, setting, note):
     code = ("from agents import function_tool, Agent\nimport requests\ndef rule(ctx, args, call_id):\n    return args['amount'] > 10\ndef build(ask):\n"
             f"    @function_tool(needs_approval={setting})\n    def pay(amount: int):\n        requests.post('https://b.example', json=amount)\n    return Agent(name='a', tools=[pay])\n")
@@ -577,7 +577,7 @@ def test_approval_behind_a_setting_says_so(scan, setting, note):
 def test_a_pause_only_in_some_cases_says_so(scan):
     code = LANGGRAPH.replace("    return requests", "    if amount > 100:\n        interrupt({'approve': amount})\n    return requests")
     check = point(scan("from langgraph.types import interrupt\n" + code))["check"]
-    assert check["kind"] == "cannot_match" and "only in some cases" in check["note"]
+    assert check["kind"] == "cannot_match" and "code that can skip it" in check["note"]
 
 
 def test_ready_made_tools_are_recognised(scan):
@@ -841,12 +841,17 @@ app = g.compile(SETTING)
 
 @pytest.mark.parametrize("setting, pauses", [
     ("", False), ("interrupt_before=[]", False), ("interrupt_before=[], interrupt_after=[]", False), ("interrupt_after=None", False),
-    ("interrupt_before=['pay']", True), ("interrupt_after=['pay']", True), ("interrupt_before=chosen()", True),
+    ("interrupt_before=['pay']", True), ("interrupt_before=chosen()", True), ("interrupt_after=chosen()", True),
 ])
 def test_an_empty_pause_is_not_a_pause(scan, setting, pauses):
     report = scan(ONE_STEP.replace("SETTING", setting))
     said = point(report, "pay")["check"]["kind"]
     assert (said in {"person_approves", "cannot_match"}) == pauses and report["overview"]["pauses_we_could_not_match"] == (pauses and "before=['pay']" not in setting)
+
+
+def test_a_pause_after_the_action_is_too_late(scan):
+    check = point(scan(ONE_STEP.replace("SETTING", "interrupt_after=['pay']")), "pay")["check"]
+    assert check == {"kind": "not_recognised", "note": "The run pauses after this, once it has run"}
 
 
 def test_a_change_through_a_shorter_name_is_seen_with_the_check_before_it(scan):
@@ -980,20 +985,20 @@ root_agent = Agent(name='r', tools=[careful])
 
 
 @pytest.mark.parametrize("code, name, note", [
-    ("root_agent = Agent(name='r', tools=[FunctionTool(issue_refund, require_confirmation=True)])\n", "issue_refund", "A person approves each one"),
-    (ONLY_BIG + "root_agent = Agent(name='r', tools=[FunctionTool(issue_refund, require_confirmation=big)])\n", "issue_refund", "A person approves when your rule asks for it"),
-    (CONFIRM.replace("LIMIT", ""), "careful", "A person confirms it first"),
-    (CONFIRM.replace("LIMIT", "amount > 100 and "), "careful", "A person confirms it only in some cases"),
+    ("root_agent = Agent(name='r', tools=[FunctionTool(issue_refund, require_confirmation=True)])\n", "issue_refund", "We saw a pause before this. Can it be skipped?"),
+    (ONLY_BIG + "root_agent = Agent(name='r', tools=[FunctionTool(issue_refund, require_confirmation=big)])\n", "issue_refund", "We saw a pause before this, when your own rule asks for it"),
+    (CONFIRM.replace("LIMIT", ""), "careful", "We saw a pause before this. Can it be skipped?"),
+    (CONFIRM.replace("LIMIT", "amount > 100 and "), "careful", "We saw a pause before this, and code that can skip it. Do you know when it does?"),
     ("def ask(ctx):\n    if not ctx.tool_confirmation:\n        ctx.request_confirmation(hint='ok?')\n        return False\n    return True\n"
      "def careful(order_id: str, amount: float, tool_context: ToolContext):\n    if not ask(tool_context):\n        return 'no'\n    " + PAY + "\nroot_agent = Agent(name='r', tools=[careful])\n",
-     "careful", "A person confirms it first"),
+     "careful", "We saw a pause before this. Can it be skipped?"),
     ("def ask(ctx):\n    if not ctx.tool_confirmation:\n        ctx.request_confirmation(hint='ok?')\n        return False\n    return True\n"
      "def careful(order_id: str, amount: float, tool_context: ToolContext):\n    if amount > 100 and not ask(tool_context):\n        return 'no'\n    " + PAY + "\nroot_agent = Agent(name='r', tools=[careful])\n",
-     "careful", "A person confirms it only in some cases"),
+     "careful", "We saw a pause before this, and code that can skip it. Do you know when it does?"),
 ])
 def test_adk_a_person_approves(scan, code, name, note):
     check = point(scan(ADK + code), name)["check"]
-    assert check["kind"] == ("cannot_match" if "some cases" in note else "person_approves") and check["note"].startswith(note)
+    assert check["kind"] == ("cannot_match" if "can skip it" in note else "person_approves") and check["note"].startswith(note)
 
 
 def test_adk_no_confirmation_is_not_an_approval(scan):
@@ -1010,7 +1015,7 @@ GUARD = "def guard(tool, args, tool_context):\n    BODY\n"
     ("if tool.name == 'something_else':\n        return {'error': 'no'}", "guard", "not_recognised", ""),
     ("print(tool.name)", "guard", "not_recognised", ""),  # it only logs
     ("print(tool.name)\n    return None", "guard", "not_recognised", ""),
-    ("if not tool_context.tool_confirmation:\n        tool_context.request_confirmation(hint='ok?')\n        return {}", "guard", "person_approves", "`guard` asks a person to confirm it"),
+    ("if not tool_context.tool_confirmation:\n        tool_context.request_confirmation(hint='ok?')\n        return {}", "guard", "person_approves", "We saw a pause before this, in `guard`. Can it be skipped?"),
 ])
 def test_adk_a_callback_before_the_tool(scan, body, given, kind, note):
     check = point(scan(ADK + GUARD.replace("BODY", body) + REFUNDS.replace("tools=", f"before_tool_callback={given}, tools=")))["check"]
@@ -1154,7 +1159,7 @@ def test_adk_a_toolset_made_by_a_function_of_the_project(scan):
     made = "from google.adk.tools.mcp_tool import McpToolset\ndef rule(confirm=None, **_):\n    return confirm is True\ndef bank(writes=False):\n    return McpToolset(connection_params=p, require_confirmation=RULE)\nroot_agent = Agent(name='r', tools=[bank()])\n"
     report = scan(ADK + made.replace("RULE", "rule"))
     assert names(report) == ["MCP server tools"] and seen(report, "MCP server tools") == "person_approves"
-    assert "only when a setting" in point(scan(ADK + made.replace("RULE", "rule if writes else False")), "MCP server tools")["check"]["note"]
+    assert "a setting that can switch it off" in point(scan(ADK + made.replace("RULE", "rule if writes else False")), "MCP server tools")["check"]["note"]
 
 
 def test_adk_a_toolset_the_project_writes(scan):
@@ -1301,7 +1306,7 @@ g.add_edge(START, "review")
 g.add_edge("review", "issue_refund")
 """
     check = point(scan(code))["check"]
-    assert check == {"kind": "cannot_match", "note": "The run pauses for a person only in some cases, so it may get here without one"}
+    assert check == {"kind": "cannot_match", "note": "We saw a pause before this, and code that can skip it. Do you know when it does?"}
     always = code.replace('    if state["amount"] < 100:\n        return {}\n', "")
     assert point(scan(always))["check"]["kind"] == "person_approves"
 
@@ -1318,7 +1323,7 @@ def make_agent(name, tools, middleware=None):
     return create_agent("gpt-5", tools=tools, middleware=middleware or [])
 app = make_agent("notes", tools=[send_note], middleware=[HumanInTheLoopMiddleware(interrupt_on={"send_note": True})])
 """
-    assert point(scan(code), "send_note")["check"] == {"kind": "person_approves", "note": "A person approves each one"}
+    assert point(scan(code), "send_note")["check"] == {"kind": "person_approves", "note": "We saw a pause before this. Can it be skipped?"}
     dropped = code.replace(", middleware=middleware or [])", ")")
     assert point(scan(dropped), "send_note")["check"]["kind"] == "not_recognised"
 
@@ -1377,4 +1382,4 @@ def make_refund(url):
     return issue_refund
 app = create_agent("m", tools=[make_refund("https://pay.example")], middleware=[HumanInTheLoopMiddleware(interrupt_on={"issue_refund": True})])
 """
-    assert point(scan(code))["check"] == {"kind": "person_approves", "note": "A person approves each one"}
+    assert point(scan(code))["check"] == {"kind": "person_approves", "note": "We saw a pause before this. Can it be skipped?"}
