@@ -16,8 +16,8 @@ FAMILIES = [
     (r"(amazon\.)?nova-|titan-", "Amazon"), (r"grok", "xAI"), (r"smollm", "Hugging Face"), (r"granite", "IBM"),
 ]
 LOCAL = re.compile(r"ollama|llama[-_]?cpp|huggingfacepipeline|vllm|lm[-_ ]?studio|gpt4all|localhost|127\.0\.0\.1", re.I)
-MAKERS = re.compile(r"^(Chat[A-Z]\w*|AzureChat\w+|init_chat_model|LLM|\w*Agent|create_react_agent|create_agent|create_supervisor|\w*Model|OpenAI|Ollama\w*)$")
-CALLS = re.compile(r"(chat\.completions|responses|messages)\.(create|parse|stream)$")
+MAKERS = re.compile(r"^(Chat[A-Z]\w*|AzureChat\w+|init_chat_model|LLM|\w*Agent|create_react_agent|create_agent|create_supervisor|\w*Model|OpenAI|Ollama\w*|LiteLlm|Gemini|Claude)$")
+CALLS = re.compile(r"(chat\.completions|responses|messages)\.(create|parse|stream)$|models\.generate_content(_stream)?$")
 
 
 def family(name: str) -> Optional[str]:

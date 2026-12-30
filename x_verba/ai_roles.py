@@ -170,6 +170,8 @@ def _plain_name(scan: "DecisionScan", action: "Action") -> str:
         name = scan.repo.string(home, _keyword(agent, "name")) if isinstance(agent, ast.Call) else None
         if name:
             return f"Run {name}"
+    if action.name == "LlmAgent":
+        return "Run " + " ".join(words(action.display) or ["the agent"])
     if action.name.startswith("crew.") and isinstance(call.func, ast.Attribute):
         owner, _ = scan.repo.class_of(module, call.func.value)
         if owner is not None:
@@ -208,6 +210,20 @@ def _role(scan: "DecisionScan", action: "Action") -> tuple[str, str, list[str]]:
             appended = any(isinstance(n, ast.Call) and _last(n.func) in {"append", "extend"} and _dotted(n.func).startswith(f"{source}.handoffs.") for n in home.nodes)
             handoffs = appended or _has(scan, home, _keyword(agent, "handoffs"))
             picks = "which tool to use, and which agent takes over" if tools and handoffs else "which tool to use" if tools else "which agent takes over" if handoffs else ""
+    elif action.name == "LlmAgent":  # Google ADK starts the agent itself, so the agent is what we look at
+        agent = scan.adk_agents[id(call)]
+        given, home = scan.repo.value(module, _keyword(call, "model"))
+        name_models(given, home)
+        if isinstance(given, ast.Call) and _last(given.func)[:1].isupper():  # LiteLlm(model="openai/gpt-5")
+            name_models(_keyword(given, "model") or (given.args[0] if given.args else None), home)
+        moves = any(t.type == "handover" for t in agent["tools"]) or bool(agent["next"])
+        tools = any(t.type == "tool_call" for t in agent["tools"])
+        picks = "which tool to use, and which agent takes over" if tools and moves else "which tool to use" if tools else "which agent takes over" if moves else ""
+        structured = _keyword(call, "output_schema") is not None
+        saved = _keyword(call, "output_key")
+        key = scan.repo.string(module, saved) if saved is not None else None
+        if not picks and key and _saved_and_tested(scan, key):
+            return "decides", f"Its answer is saved as `{key}`, and a later step acts on it", models
     elif action.name.startswith("crew."):
         crew = call.func.value if isinstance(call.func, ast.Attribute) else None
         crews = [(c, m) for c, m in _chain(scan, module, crew) if _last(c.func) == "Crew"]
@@ -237,8 +253,11 @@ def _role(scan: "DecisionScan", action: "Action") -> tuple[str, str, list[str]]:
             picks = "which tool to use"
     else:
         name_models(_keyword(call, "model"), module)
-        if _has(scan, module, _keyword(call, "tools")):
+        settings, home = scan.repo.value(module, _keyword(call, "config", "generation_config"))  # Gemini takes its tools and its form in here
+        settings = settings if isinstance(settings, ast.Call) else None
+        if _has(scan, module, _keyword(call, "tools")) or (settings and _has(scan, home, _keyword(settings, "tools"))):
             picks = "which tool to use"
+        structured = settings is not None and _keyword(settings, "response_schema", "response_json_schema") is not None
         if isinstance(call.func, ast.Attribute):
             for made, home in _chain(scan, module, call.func.value):
                 if _last(made.func) == "bind_tools":

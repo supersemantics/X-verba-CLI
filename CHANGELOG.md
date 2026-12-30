@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.10.0: reads Google ADK
+
+**Before:** for an agent built with Google ADK, the report could only say that it can't read it yet.
+
+**After:** it reads Google ADK agents written in Python, the same way it reads the other four frameworks:
+
+- **What the AI can use:** your own functions, Google's ready-made tools, tools from an outside (MCP) server, and tools written as a class. Handing over to another agent is listed too, and the report says when that agent can change things.
+- **Workflow steps:** functions that run as a step of an ADK `Workflow`.
+- **What's in front:** `require_confirmation`, `request_confirmation`, a `before_tool_callback` on the agent or in a plugin, and VSL gates. A callback that only logs isn't counted as a check. If we can't read a callback, the report says so and doesn't count it either.
+- **A first check to copy** for Google ADK, with `pip install vsl-google-adk`.
+- When tools come from somewhere we can't follow, the report says so. Agents written in YAML are mentioned in a note, not read.
+
+For every framework:
+
+- **ROS 2 is named.** The report says it can't read a robot project yet, and links the VSL adapter for ROS 2.
+- **Direct calls to Gemini** (`generate_content`) are listed as AI calls.
+- **Functions passed on by another file are followed,** for example through an `__init__.py` or `from tools import *`. This can move an action to a different group, because its real code is now read.
+- **Tools added to a list later are found,** such as `tools.append(delete_file)`. Before, they could be missing from the report without a word.
+- Agent names in any alphabet are shown. Before, a Chinese or Japanese name came out empty or cut short.
+- More names suggest a change, such as `reimburse`, `trigger`, `lock` and `activate`.
+
+The report format is unchanged.
+
 ## 0.9.2: simpler install lines
 
 - The first check to copy now installs the OpenAI Agents SDK and CrewAI packages from PyPI: `pip install vsl-openai-agents` and `pip install vsl-crewai`. Before, both were installed from GitHub.

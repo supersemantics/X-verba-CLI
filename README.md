@@ -62,11 +62,12 @@ You don't need VSL to run a scan. Adding checks is a separate step: each link in
 | LangChain | Python | [Python](https://github.com/supersemantics/VSL-LangChain) |
 | OpenAI Agents SDK | Python | [Python](https://github.com/supersemantics/vsl-openai-agents) |
 | CrewAI | Python | [Python](https://github.com/supersemantics/vsl-crewai) |
-| Google ADK | Not yet | [Python](https://github.com/supersemantics/vsl-google-adk) |
+| Google ADK | Python | [Python](https://github.com/supersemantics/vsl-google-adk) |
 | Microsoft Agent Framework | Not yet | [Python](https://github.com/supersemantics/VSL-Microsoft-agent-framework), [.NET](https://github.com/supersemantics/VSL-Microsoft-agent-framework.NET) |
 | Microsoft Agent Governance Toolkit | Not yet | [Python](https://github.com/supersemantics/VSL-agent-governance-toolkit) |
 | AWS Strands | Not yet | [Python](https://github.com/supersemantics/vsl-strands), [TypeScript](https://github.com/supersemantics/vsl-strandsjs) |
 | AWS Bedrock AgentCore | Not yet | [Python](https://github.com/supersemantics/vsl-agentcore), [TypeScript](https://github.com/supersemantics/vsl-agentcorejs) |
+| ROS 2 (robots) | Not yet | [Python](https://github.com/supersemantics/VSL-ROS2) |
 
 ## Checks it recognises
 
@@ -76,7 +77,7 @@ You don't need VSL to run a scan. Adding checks is a separate step: each link in
 | **Framework guardrail** | A guardrail from the framework runs first |
 | **VSL gate** | A rule written with [VSL-Core](https://github.com/supersemantics/VSL-Core) runs first |
 | **Its own code** | The action's own code tests something before it goes ahead |
-| **Can't tell** | The project pauses for a person, but we can't match that to this action |
+| **Can't tell** | Something runs first or waits for a person, but we can't tell what it checks or whether it covers this action |
 | **We didn't recognise one** | There may still be one. Many teams build their own |
 
 The report names the kind of check. It doesn't grade it.
@@ -85,7 +86,7 @@ The report names the kind of check. It doesn't grade it.
 
 - **It can miss things.** It says "at least" because an action built in an unusual way may not show up.
 - **It often misses home-made approval steps.** That's why it asks "What stops this if the AI is wrong?" and never says a check is missing.
-- **It reads Python files only.** Notebooks and other languages are counted in the report, not read.
+- **It reads Python files only.** Notebooks and other languages are counted in the report, not read. Google ADK agents written in YAML are mentioned in a note.
 - **It can get a kind wrong.** Every line links to a place in the code, so look before you act on it.
 - **It reads code. It doesn't watch the agent run,** and it isn't a security scan or proof of compliance.
 
