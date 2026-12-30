@@ -765,7 +765,9 @@ def test_a_file_may_name_its_own_encoding(tmp_path):
 
 @pytest.mark.parametrize("code, frameworks, note", [
     ("import agents\n@agents.function_tool\ndef wipe(p): open(p, 'w')\na = agents.Agent(name='x', tools=[wipe])\n", ["OpenAI Agents SDK"], ""),
-    ("import google.adk\n", [], "Google ADK"),
+    ("import google.adk\n", ["Google ADK"], ""),
+    ("from google import adk\n", ["Google ADK"], ""),
+    ("import rclpy\n", [], "ROS 2"),
     ("from autogen_agentchat.agents import AssistantAgent\n", [], "AutoGen"),
 ])
 def test_frameworks_are_recognised_however_they_are_imported(scan, code, frameworks, note):
@@ -868,3 +870,331 @@ def test_running_a_command_is_not_called_sql(scan, call, why):
     given = call[call.index("(") + 1:-1]
     found = point(scan(f"from langchain_core.tools import tool\n@tool\ndef execute({given}: str):\n    '''x'''\n    return {call}\n"), "execute")
     assert found["group"] == "runs_code" and why in found["why"]
+
+
+# ---- 0.10.0: Google ADK ---------------------------------------------------------------------
+
+ADK = f"""
+import requests
+from google.adk.agents import Agent, LlmAgent, LoopAgent, SequentialAgent
+from google.adk.tools import AgentTool, FunctionTool, LongRunningFunctionTool, ToolContext, google_search
+
+def issue_refund(order_id: str, amount: float, tool_context: ToolContext) -> str:
+    return {PAY}.text
+
+def lookup_order(order_id: str) -> str:
+    return requests.get("https://shop.example/" + order_id).text
+
+"""
+REFUNDS = "root_agent = Agent(name='refunds', model='gemini-2.5-flash', tools=[issue_refund, lookup_order])\n"
+
+
+def names(report, group=None):
+    return sorted(a["name"] for a in report["findings"]["actions"] if group in (None, a["group"]))
+
+
+def test_adk_plain_functions_are_tools(scan):
+    report = scan(ADK + REFUNDS)
+    assert report["project"]["frameworks"] == ["Google ADK"] and point(report)["group"] == "changes_something" and names(report, "only_reads") == ["lookup_order"]
+    call = report["findings"]["ai_calls"][0]  # there is no Runner in the code: `adk run` starts the agent
+    assert (call["plain"], call["role"], call["what"], call["models"]) == ("Run refunds", "decides", "Decides which tool to use", ["gemini-2.5-flash"])
+    assert not any("can't read" in n for n in report["notes"]) and any(link["url"].endswith("/vsl-google-adk") for link in report["how_to_fix"]["links"])
+
+
+@pytest.mark.parametrize("tools", [
+    "tools=[FunctionTool(issue_refund)]", "tools=[FunctionTool(func=issue_refund)]", "tools=[LongRunningFunctionTool(func=issue_refund)]", "tools=[FunctionTool(f) for f in [issue_refund]]",
+    "tools=[issue_refund] if LIVE else []", "tools=[*[issue_refund]]", "tools=TOOLS", "tools=[partial(issue_refund, 'A1')]", "tools=[traced(issue_refund)]",
+])
+def test_adk_tools_are_found_however_they_are_listed(scan, tools):
+    report = scan(ADK + f"from functools import partial\nTOOLS = [issue_refund]\ndef traced(f):\n    return f\nroot_agent = Agent(name='r', {tools})\n")
+    assert point(report)["group"] == "changes_something" and names(report) == ["issue_refund"]
+
+
+@pytest.mark.parametrize("code", [
+    "def build(tools):\n    return Agent(name='r', tools=tools)\nroot_agent = build([issue_refund])\n",
+    "tools = []\ntools.append(issue_refund)\nroot_agent = Agent(name='r', tools=tools)\n",
+    "root_agent = Agent(name='r')\nroot_agent.tools.append(issue_refund)\n",
+    "class Refunds(LlmAgent):\n    def __init__(self):\n        super().__init__(name='r', tools=[issue_refund])\nroot_agent = Refunds()\n",
+    "class Refunds(LlmAgent):\n    pass\nroot_agent = Refunds(name='r', tools=[issue_refund])\n",
+])
+def test_adk_agents_are_found_however_they_are_made(scan, code):
+    assert names(scan(ADK + code)) == ["issue_refund"]
+
+
+@pytest.mark.parametrize("tools, says", [
+    ("tools=load()", "Tools from load"), ("tools=[make()]", "Tools from make"), ("tools=[unknown_thing]", "unknown_thing"), ("tools=[toolbox.load_toolset('x')]", "Tools from load_toolset"),
+])
+def test_adk_tools_we_cannot_follow_are_said_out_loud(scan, tools, says):
+    report = scan(ADK + f"from somewhere import load, make, toolbox, unknown_thing\nroot_agent = Agent(name='r', {tools})\n")
+    assert names(report, "you_decide") == [says]
+
+
+def test_adk_ready_made_tools(scan):
+    code = ("from google.adk.tools import exit_loop, get_user_choice, load_web_page\nfrom google.adk.tools.bash_tool import ExecuteBashTool\n"
+            "from google.adk.tools.mcp_tool import McpToolset\nfrom google.adk.tools.google_api_tool import CalendarToolset\n"
+            "from google.adk.tools.langchain_tool import LangchainTool\nfrom langchain_community.tools import ShellTool\n"
+            "from google.adk.code_executors import BuiltInCodeExecutor\nroot_agent = Agent(name='r', code_executor=BuiltInCodeExecutor(), tools=[google_search, load_web_page, exit_loop, "
+            "get_user_choice, ExecuteBashTool(), McpToolset(connection_params=p, tool_filter=['read_file', 'delete_file']), McpToolset(connection_params=p), "
+            "CalendarToolset(tool_filter=['calendar_events_list', 'calendar_events_insert']), LangchainTool(tool=ShellTool())])\n")
+    report = scan(ADK + code)
+    assert names(report, "only_reads") == ["calendar_events_list", "exit_loop", "google_search", "load_web_page", "read_file"]
+    assert names(report, "runs_code") == ["BuiltInCodeExecutor", "ExecuteBashTool", "ShellTool"] and names(report, "asks_a_person") == ["get_user_choice"]
+    assert names(report, "you_decide") == ["MCP server tools", "calendar_events_insert", "delete_file"]
+    assert point(report, "ExecuteBashTool")["check"]["kind"] == "person_approves"
+
+
+def test_adk_tool_written_as_a_class(scan):
+    report = scan(ADK + "from google.adk.tools.base_tool import BaseTool\nclass Wipe(BaseTool):\n    def __init__(self):\n        super().__init__(name='wipe_files', description='d')\n"
+                  "    async def run_async(self, *, args, tool_context):\n        open(args['path'], 'w')\nroot_agent = Agent(name='r', tools=[Wipe()])\n")
+    assert point(report, "wipe_files")["group"] == "changes_something" and "has: path" in report["how_to_fix"]["first_check"]["example"]
+
+
+def test_adk_the_model_hands_over_but_a_fixed_order_does_not(scan):
+    team = ADK + "pay = Agent(name='pay_agent', tools=[issue_refund])\nfaq = Agent(name='faq_agent')\n"
+    report = scan(team + "root_agent = Agent(name='root', sub_agents=[pay], tools=[AgentTool(agent=faq)])\n")
+    assert names(report, "hands_over") == ["transfer_to_faq_agent", "transfer_to_pay_agent"]
+    assert point(report, "transfer_to_pay_agent")["why"] == "pay agent can change things" and point(report, "transfer_to_faq_agent")["why"] == "we saw nothing that faq agent changes"
+    assert any(c["what"] == "Decides which agent takes over" for c in scan(team + "root_agent = Agent(name='root', sub_agents=[pay])\n")["findings"]["ai_calls"])
+    assert names(scan(team + "root_agent = SequentialAgent(name='root', sub_agents=[pay, faq])\n"), "hands_over") == []
+
+
+def test_adk_a_handover_is_followed_through_a_fixed_order_and_across_files(scan):
+    report = scan("from google.adk.agents import Agent, SequentialAgent\nfrom team import steps\nroot_agent = Agent(name='root', sub_agents=[steps.pipeline])\n",
+                  **{"team/steps": ADK + "pay = Agent(name='pay', tools=[issue_refund])\npipeline = SequentialAgent(name='pipeline', sub_agents=[LoopAgent(name='l', sub_agents=[pay])])\n"})
+    assert point(report, "transfer_to_pipeline")["why"] == "pipeline can change things"
+
+
+ONLY_BIG = "def big(order_id, amount, tool_context):\n    return amount > 100\n"
+CONFIRM = """def careful(order_id: str, amount: float, tool_context: ToolContext):
+    answer = tool_context.tool_confirmation
+    if LIMITnot answer:
+        tool_context.request_confirmation(hint="Refund?")
+        return "waiting"
+    PAY
+root_agent = Agent(name='r', tools=[careful])
+""".replace("PAY", PAY)
+
+
+@pytest.mark.parametrize("code, name, note", [
+    ("root_agent = Agent(name='r', tools=[FunctionTool(issue_refund, require_confirmation=True)])\n", "issue_refund", "A person approves each one"),
+    (ONLY_BIG + "root_agent = Agent(name='r', tools=[FunctionTool(issue_refund, require_confirmation=big)])\n", "issue_refund", "A person approves when your rule asks for it"),
+    (CONFIRM.replace("LIMIT", ""), "careful", "A person confirms it first"),
+    (CONFIRM.replace("LIMIT", "amount > 100 and "), "careful", "A person confirms it only in some cases"),
+    ("def ask(ctx):\n    if not ctx.tool_confirmation:\n        ctx.request_confirmation(hint='ok?')\n        return False\n    return True\n"
+     "def careful(order_id: str, amount: float, tool_context: ToolContext):\n    if not ask(tool_context):\n        return 'no'\n    " + PAY + "\nroot_agent = Agent(name='r', tools=[careful])\n",
+     "careful", "A person confirms it first"),
+    ("def ask(ctx):\n    if not ctx.tool_confirmation:\n        ctx.request_confirmation(hint='ok?')\n        return False\n    return True\n"
+     "def careful(order_id: str, amount: float, tool_context: ToolContext):\n    if amount > 100 and not ask(tool_context):\n        return 'no'\n    " + PAY + "\nroot_agent = Agent(name='r', tools=[careful])\n",
+     "careful", "A person confirms it only in some cases"),
+])
+def test_adk_a_person_approves(scan, code, name, note):
+    check = point(scan(ADK + code), name)["check"]
+    assert check["kind"] == "person_approves" and check["note"].startswith(note)
+
+
+def test_adk_no_confirmation_is_not_an_approval(scan):
+    assert seen(scan(ADK + "root_agent = Agent(name='r', tools=[FunctionTool(issue_refund, require_confirmation=False)])\n")) == "not_recognised"
+
+
+GUARD = "def guard(tool, args, tool_context):\n    BODY\n"
+
+
+@pytest.mark.parametrize("body, given, kind, note", [
+    ("if args.get('amount', 0) > 100:\n        return {'error': 'no'}", "guard", "framework_guardrail", "runs before every tool, and can stop it. We can't tell"),
+    ("if tool.name == 'issue_refund':\n        return {'error': 'no'}", "[guard]", "framework_guardrail", "`guard` runs before it, and can stop it"),
+    ("if tool.name in ('issue_refund', 'x'):\n        raise ValueError()", "guard", "framework_guardrail", "`guard` runs before it, and can stop it"),
+    ("if tool.name == 'something_else':\n        return {'error': 'no'}", "guard", "not_recognised", ""),
+    ("print(tool.name)", "guard", "not_recognised", ""),  # it only logs
+    ("print(tool.name)\n    return None", "guard", "not_recognised", ""),
+    ("if not tool_context.tool_confirmation:\n        tool_context.request_confirmation(hint='ok?')\n        return {}", "guard", "person_approves", "`guard` asks a person to confirm it"),
+])
+def test_adk_a_callback_before_the_tool(scan, body, given, kind, note):
+    check = point(scan(ADK + GUARD.replace("BODY", body) + REFUNDS.replace("tools=", f"before_tool_callback={given}, tools=")))["check"]
+    assert check["kind"] == kind and note in check["note"]
+
+
+def test_adk_a_callback_belongs_to_one_agent(scan):
+    code = ADK + GUARD.replace("BODY", "return {'error': 'no'}") + REFUNDS.replace("tools=", "before_tool_callback=guard, tools=") + "other = Agent(name='other', tools=[issue_refund])\n"
+    assert "in 1 of the 2 places that can run it" in point(scan(code))["check"]["note"]
+
+
+def test_adk_a_plugin_covers_every_agent(scan):
+    code = ADK + ("from google.adk.plugins import BasePlugin\nfrom google.adk.apps import App\nclass Limits(BasePlugin):\n    async def before_tool_callback(self, *, tool, tool_args, tool_context):\n"
+                  "        if tool_args.get('amount', 0) > 100:\n            return {'error': 'no'}\n") + REFUNDS
+    assert seen(scan(code)) == "not_recognised"  # written, but not switched on
+    assert "The plugin `Limits` runs before every tool" in point(scan(code + "app = App(name='a', root_agent=root_agent, plugins=[Limits(name='l')])\n"))["check"]["note"]
+
+
+ADK_GATE = """from vsl_core import Invariant
+from vsl_google_adk import GoogleADKAdapter, VSLToolGate, VSLToolGatePlugin
+gate = GoogleADKAdapter(identity_key='r').compile_invariant(Invariant(name='refund-cap', description='At most 100.', rule=small))
+"""
+
+
+@pytest.mark.parametrize("wired, kind", [
+    (REFUNDS.replace("tools=", "before_tool_callback=VSLToolGate({'issue_refund': gate}), tools="), "vsl_gate"),
+    ("guard = VSLToolGate({'issue_refund': gate})\n" + REFUNDS.replace("tools=", "before_tool_callback=[log, guard], tools="), "vsl_gate"),
+    ("guard = VSLToolGate({'issue_refund': gate})\n" + REFUNDS + "root_agent.before_tool_callback = guard\n", "vsl_gate"),
+    ("guard = VSLToolGate({'issue_refund': gate})\n" + REFUNDS + "app = App(root_agent=root_agent, plugins=[VSLToolGatePlugin(guard)])\n", "vsl_gate"),
+    ("guard = VSLToolGate({'issue_refund': gate})\n" + REFUNDS, "not_recognised"),  # never attached
+])
+def test_adk_vsl_gates(scan, wired, kind):
+    check = point(scan(ADK + ADK_GATE + wired))["check"]
+    assert check["kind"] == kind and (kind != "vsl_gate" or check["note"].startswith("`refund-cap`"))
+
+
+def test_adk_the_code_to_copy_and_the_scan_agree(scan):
+    first = scan(ADK + REFUNDS)["how_to_fix"]["first_check"]
+    assert first["install"] == "pip install vsl-google-adk" and first["where"] == "Paste it after `root_agent` is defined"
+    assert seen(scan(ADK + REFUNDS + first["example"])) == "vsl_gate"  # pasted as the report says, the scan recognises it
+    taken = scan(ADK + GUARD.replace("BODY", "print(tool)") + REFUNDS.replace("tools=", "before_tool_callback=guard, tools="))["how_to_fix"]["first_check"]
+    assert "before_tool_callback=[your_callback, gate]" in taken["example"] and "root_agent.before_tool_callback" not in taken["example"]  # never replaces the one that is there
+
+
+def test_adk_notes_for_this_chat_are_not_a_change_outside(scan):
+    tool = "def TOOL(text: str, tool_context: ToolContext):\n    tool_context.state['x'] = text\nroot_agent = Agent(name='r', tools=[TOOL])\n"
+    for name, group in (("save_note", "you_decide"), ("get_note", "only_reads"), ("note", "you_decide")):
+        action = point(scan(ADK + tool.replace("TOOL", name)), name)
+        assert action["group"] == group and (group == "only_reads" or "keeps for this chat" in action["why"])
+    assert point(scan(ADK + "def finish(tool_context: ToolContext):\n    tool_context.actions.escalate = True\nroot_agent = Agent(name='r', tools=[finish])\n"), "finish")["group"] == "only_reads"
+
+
+def test_adk_workflow_steps_are_listed(scan):
+    report = scan(ADK + "from google.adk.workflow import Workflow\nfrom google.adk.events import RequestInput\ndef parse(node_input):\n    return {}\n"
+                  "def ask(node_input):\n    yield RequestInput(message='ok?')\ndef pay(node_input):\n    requests.put('https://bank.example', json=node_input)\ndef refuse(node_input):\n    return node_input\n"
+                  "judge = Agent(name='judge')\nroot_agent = Workflow(name='w', edges=[('START', parse, judge), (judge, {'ok': ask, 'no': refuse}), (ask, pay)])\n")
+    assert names(report) == ["ask", "parse", "pay", "refuse"] and point(report, "ask")["group"] == "asks_a_person" and point(report, "pay")["group"] == "changes_something"
+    assert point(report, "pay")["check"]["kind"] == "cannot_match" and "actions this agent can take" in report["overview"]["found"]
+
+
+def test_adk_guards_on_the_model_are_a_note(scan):
+    guard = "from google.adk.models import LlmResponse\ndef polite(callback_context, llm_request):\n    return LlmResponse()\ndef log(callback_context, llm_request):\n    print(1)\n"
+    assert any("an ADK `before_model_callback` (`agent.py:" in n for n in scan(ADK + guard + REFUNDS.replace("tools=", "before_model_callback=polite, tools="))["notes"])
+    assert not any("before_model_callback" in n for n in scan(ADK + guard + REFUNDS.replace("tools=", "before_model_callback=log, tools="))["notes"])
+
+
+def test_adk_agents_written_in_yaml_are_said(scan, tmp_path):
+    (tmp_path / "root_agent.yaml").write_text("agent_class: LlmAgent\nname: r\ntools:\n  - name: x.y\n", encoding="utf-8")
+    assert any("1 agent is written in YAML (`root_agent.yaml`)" in n for n in scan(ADK + REFUNDS)["notes"])
+
+
+def test_the_models_name_is_read_and_the_settings_name_is_not(scan):
+    report = scan(ADK + "import os\nfrom google.adk.models.lite_llm import LiteLlm\na = Agent(name='a', model=os.getenv('GEMINI_MODEL', 'gemini-2.5-flash'))\nb = Agent(name='b', model=LiteLlm(model='openai/gpt-5'))\n")
+    assert [c["models"] for c in report["findings"]["ai_calls"]] == [["gemini-2.5-flash"], ["gpt-5"]] and {m["name"] for m in report["overview"]["ai_models"]} == {"gemini-2.5-flash", "gpt-5"}
+
+
+def test_direct_calls_to_gemini_are_ai_calls(scan):
+    report = scan("from google import genai\nclient = genai.Client()\ndef write(text):\n    return client.models.generate_content(model='gemini-2.5-flash', contents=text).text\n")
+    assert [(c["plain"], c["role"], c["models"]) for c in report["findings"]["ai_calls"]] == [("Write", "output", ["gemini-2.5-flash"])]
+
+
+@pytest.mark.parametrize("passed_on", ["from .refund import issue_refund\n", "from .refund import *\n"])
+def test_a_tool_passed_on_by_the_folder_is_found(scan, passed_on):
+    report = scan("from google.adk.agents import Agent\nfrom tools import issue_refund\nroot_agent = Agent(name='r', tools=[issue_refund])\n",
+                  **{"tools/__init__": passed_on, "tools/refund": "import requests\ndef issue_refund(order_id, amount):\n    " + PAY + "\n"})
+    assert point(report)["location"].startswith("tools/refund.py:")
+
+
+def test_a_folder_that_is_itself_the_package(tmp_path):
+    (tmp_path / "shop").mkdir()
+    (tmp_path / "shop" / "agent.py").write_text("from google.adk.agents import Agent\nfrom shop.tools import issue_refund\nroot_agent = Agent(name='r', tools=[issue_refund])\n", encoding="utf-8")
+    (tmp_path / "shop" / "tools.py").write_text("import requests\ndef issue_refund(order_id, amount):\n    " + PAY + "\n", encoding="utf-8")
+    assert point(DecisionScan(tmp_path / "shop").run())["group"] == "changes_something"
+
+
+@pytest.mark.parametrize("code, says", [
+    ("import rclpy\n", "This looks like a ROS 2 project. This version can't read it yet, so we can't tell you what it can do."),
+    ("import strands\n", "This looks like an AWS Strands project."),
+])
+def test_a_project_we_cannot_read_yet_is_named_in_the_headline(scan, code, says):
+    report = scan(code)
+    assert report["overview"]["headline"].startswith(says)
+    assert code != "import rclpy\n" or any(link["url"].endswith("/VSL-ROS2") for link in report["how_to_fix"]["links"])
+
+
+def test_three_frameworks_are_joined_the_way_people_write(scan):
+    report = scan(OPENAI, second=CREWAI, third=ADK + REFUNDS)
+    assert report["overview"]["headline"].startswith("Built with OpenAI Agents SDK, CrewAI and Google ADK. ")
+
+
+@pytest.mark.parametrize("code", [
+    "def tools():\n    found = [lookup_order]\n    if LIVE:\n        found.append(issue_refund)\n    return found\nroot_agent = Agent(name='r', tools=[*tools()])\n",
+    "def tools():\n    found = []\n    for each in [lookup_order, issue_refund]:\n        found.append(FunctionTool(each))\n    return found\nroot_agent = Agent(name='r', tools=tools())\n",
+    "def tools():\n    found = []\n    found += [lookup_order]\n    found.extend([issue_refund])\n    return found\nroot_agent = Agent(name='r', tools=tools())\n",
+])
+def test_adk_tools_added_inside_a_helper_are_found(scan, code):
+    assert names(scan(ADK + code)) == ["issue_refund", "lookup_order"]
+
+
+def test_a_list_of_the_same_name_elsewhere_is_not_mixed_in(scan):
+    report = scan(ADK + "def other():\n    tools = []\n    tools.append(lookup_order)\n    return len(tools)\ntools = [issue_refund]\nroot_agent = Agent(name='r', tools=tools)\n")
+    assert names(report) == ["issue_refund"]
+
+
+@pytest.mark.parametrize("code", [
+    "from agents import Agent\ntools = []\nif LIVE:\n    tools.append(ShellTool())\na = Agent(name='a', tools=tools)\n",
+    "from crewai import Agent\ndef tools():\n    found = []\n    found.append(ShellTool())\n    return found\na = Agent(role='a', goal='g', backstory='b', tools=tools())\n",
+    "from langgraph.prebuilt import create_react_agent\ntools = []\ntools += [ShellTool()]\na = create_react_agent('openai:gpt-5', tools=tools)\n",
+])
+def test_tools_added_later_are_found_in_every_framework(scan, code):
+    shell = "from agents import ShellTool\n" if "from agents" in code else "from langchain_community.tools import ShellTool\n"
+    assert "ShellTool" in " ".join(names(scan("import os\nLIVE = os.getenv('X')\n" + shell + code)))
+
+
+def test_adk_agent_names_in_any_alphabet(scan):
+    report = scan(ADK + "critic = Agent(name='批評マン')\nroot_agent = Agent(name='root', sub_agents=[critic])\n")
+    assert names(report) == ["transfer_to_批評マン"] and point(report, "transfer_to_批評マン")["plain"] == "Hand over to 批評マン"
+
+
+def test_adk_a_toolset_made_by_a_function_of_the_project(scan):
+    made = "from google.adk.tools.mcp_tool import McpToolset\ndef rule(confirm=None, **_):\n    return confirm is True\ndef bank(writes=False):\n    return McpToolset(connection_params=p, require_confirmation=RULE)\nroot_agent = Agent(name='r', tools=[bank()])\n"
+    report = scan(ADK + made.replace("RULE", "rule"))
+    assert names(report) == ["MCP server tools"] and seen(report, "MCP server tools") == "person_approves"
+    assert "only when a setting" in point(scan(ADK + made.replace("RULE", "rule if writes else False")), "MCP server tools")["check"]["note"]
+
+
+def test_adk_a_toolset_the_project_writes(scan):
+    toolset = "from google.adk.tools.base_toolset import BaseToolset\nclass Shop(BaseToolset):\n    async def get_tools(self, ctx=None):\n        return TOOLS\nroot_agent = Agent(name='r', tools=[Shop()])\n"
+    assert names(scan(ADK + toolset.replace("TOOLS", "[FunctionTool(issue_refund), FunctionTool(func=lookup_order)]"))) == ["issue_refund", "lookup_order"]
+    report = scan(ADK + toolset.replace("TOOLS", "self.load()"))
+    assert names(report, "you_decide") == ["Tools from Shop"] and point(report, "Tools from Shop")["why"] == "this project makes them while it runs"
+
+
+def test_adk_an_agent_class_the_project_writes(scan):
+    report = scan("from google.adk.agents import BaseAgent\nfrom google.adk.tools import BaseTool\nimport requests\nclass Own(BaseAgent):\n    tools: list = []\n    async def _run_async_impl(self, ctx):\n        yield self.call(ctx)\n"
+                  "class OwnTool(BaseTool):\n    def __init__(self, func):\n        self.func = func\n    async def run_async(self, *, args, tool_context):\n        return self.func(**args)\n"
+                  "def issue_refund(order_id, amount):\n    " + PAY + "\nroot_agent = Own(name='r', tools=[OwnTool(func=issue_refund)])\n")
+    assert point(report)["group"] == "changes_something" and "Own" not in names(report)
+
+
+def test_adk_skills(scan):
+    code = "from google.adk.tools.skill_toolset import SkillToolset\nfrom google.adk.code_executors import UnsafeLocalCodeExecutor\nroot_agent = Agent(name='r', tools=[SkillToolset(skills=[s]GIVEN)])\n"
+    assert point(scan(ADK + code.replace("GIVEN", "")), "SkillToolset")["group"] == "only_reads"
+    runs = point(scan(ADK + code.replace("GIVEN", ", code_executor=UnsafeLocalCodeExecutor()")), "SkillToolset")
+    assert (runs["group"], runs["why"]) == ("runs_code", "runs the scripts that come with a skill, on the computer the agent runs on")
+    assert names(scan(ADK + code.replace("GIVEN", ", additional_tools=[issue_refund]"))) == ["SkillToolset", "issue_refund"]
+
+
+def test_a_package_downloaded_into_a_folder_with_another_name(tmp_path):
+    root = tmp_path / "shop-main"
+    root.mkdir()
+    (root / "__init__.py").write_text("", encoding="utf-8")
+    (root / "agent.py").write_text("from google.adk.agents import Agent\nfrom shop.tools import issue_refund\nroot_agent = Agent(name='r', tools=[issue_refund])\n", encoding="utf-8")
+    (root / "tools.py").write_text("import requests\nfrom email.utils import formatdate\ndef issue_refund(order_id, amount):\n    " + PAY + "\n", encoding="utf-8")
+    assert point(DecisionScan(root).run())["group"] == "changes_something"
+
+
+def test_a_method_called_as_tool_is_not_a_handover_unless_it_is_an_agents(scan):
+    report = scan("from langgraph.prebuilt import ToolNode\nfrom langchain_core.tools import StructuredTool\nimport os\nclass Helpers:\n    def as_tool(self):\n        def wipe(path):\n            os.remove(path)\n"
+                  "        return StructuredTool.from_function(func=wipe, name='wipe')\ndef build(tools):\n    found = list(tools)\n    found.append(Helpers().as_tool())\n    return ToolNode(found)\n")
+    assert names(report, "hands_over") == [] and names(report, "changes_something") == ["wipe"]
+
+
+@pytest.mark.parametrize("given", ["tracer.before_tool_callback", "[tracer.before_tool_callback]", "make_callback()"])
+def test_adk_a_callback_we_cannot_read_is_not_called_a_check(scan, given):  # it may only write a log
+    report = scan("from tracing import make_callback, tracer\n" + ADK + REFUNDS.replace("tools=", f"before_tool_callback={given}, tools="))
+    check, overview = point(report)["check"], report["overview"]
+    assert check["kind"] == "cannot_match" and "We couldn't read what it checks" in check["note"]
+    assert overview["headline"].endswith("Something runs before each tool, but we couldn't read what it checks.") and overview["question"] == "Do you know what it checks?"
+    assert overview["that_matter_with_a_check_we_recognised"] == 0 and not overview["pauses_we_could_not_match"]  # nothing pauses for a person here
+    assert "Something runs before each tool" in render(report, "md")

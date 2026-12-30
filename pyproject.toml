@@ -14,7 +14,7 @@ authors = [
 keywords = [
   "ai-agents", "ai-safety", "static-analysis",
   "agent-governance", "langgraph", "langchain",
-  "openai-agents", "crewai"
+  "openai-agents", "crewai", "google-adk"
 ]
 classifiers = [
   "Development Status :: 3 - Alpha",

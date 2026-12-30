@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 from .ai_models import find_models
-from .decision_scan import CREWAI, LANGCHAIN, LANGGRAPH, OPENAI, words
+from .decision_scan import ADK, CREWAI, LANGCHAIN, LANGGRAPH, OPENAI, words
 
 if TYPE_CHECKING:
     from .decision_scan import Action, DecisionScan
@@ -29,7 +29,7 @@ CONTACT = "hello@supersemantics.org"
 ADAPTER_REPOS = {
     LANGGRAPH: "VSL-Langgraph", LANGCHAIN: "VSL-LangChain", OPENAI: "vsl-openai-agents", CREWAI: "vsl-crewai",
     "Microsoft Agent Framework": "VSL-Microsoft-agent-framework", "AWS Strands": "vsl-strands", "AWS Bedrock AgentCore": "vsl-agentcore",
-    "Microsoft Agent Governance Toolkit": "VSL-agent-governance-toolkit", "Google ADK": "vsl-google-adk",
+    "Microsoft Agent Governance Toolkit": "VSL-agent-governance-toolkit", ADK: "vsl-google-adk", "ROS 2": "VSL-ROS2",
 }
 GROUPS = {  # group -> (one, many, title)
     "changes_something": ("looks like it changes something", "look like they change something", "Looks like it changes something"),
@@ -169,6 +169,7 @@ def _questions(actions: list["Action"], scan: "DecisionScan") -> list[dict[str, 
 ADAPTERS = {
     OPENAI: ("OpenAIAgentsAdapter", "vsl_openai_agents", "pip install vsl-openai-agents"),
     CREWAI: ("CrewAIAdapter", "vsl_crewai", "pip install vsl-crewai"),
+    ADK: ("GoogleADKAdapter", "vsl_google_adk", "pip install vsl-google-adk"),
     LANGCHAIN: ("LangChainAdapter", "vsl_langchain", "pip install vsl-langchain"),
     LANGGRAPH: ("LangGraphAdapter", "vsl_langgraph", "pip install vsl-langgraph"),
 }
@@ -189,7 +190,7 @@ def _first_check(matter: list["Action"]) -> Optional[dict[str, str]]:
     slug = re.sub(r"[^a-z0-9]+", "_", action.name.lower()).strip("_") or "action"
     if slug[0].isdigit():
         slug = f"action_{slug}"
-    helper = {OPENAI: ", VSLToolGate", CREWAI: ", VSLToolGate", LANGCHAIN: ", VSLToolMiddleware", LANGGRAPH: ", gated_node"}[framework]
+    helper = {OPENAI: ", VSLToolGate", CREWAI: ", VSLToolGate", ADK: ", VSLToolGate", LANGCHAIN: ", VSLToolMiddleware", LANGGRAPH: ", gated_node"}[framework]
     identity = "" if framework in {LANGCHAIN, LANGGRAPH} else f'identity_key="{(action.agent_var or "my-agent").replace("_", "-")}"'
     has = "state has" if on_graph else 'request["args"] has' if framework == LANGCHAIN else "request has"
     fields = ", ".join(action.params) or "what the model asked for"
@@ -213,6 +214,16 @@ check = {adapter}({identity}).compile_invariant(Invariant(
     elif framework == CREWAI:
         code += f'VSLToolGate({{{_quoted(action.name)}: check}}).install()'
         where = "Paste it before the crew starts"
+    elif framework == ADK:
+        taken = any(route.get("callbacks") for route in action.routes)
+        given = "[your_callback, gate]" if taken else "gate"
+        code += f'gate = VSLToolGate({{{_quoted(action.name)}: check}})\n'
+        if action.agent_var and not taken:
+            code += f"{action.agent_var}.before_tool_callback = gate"
+            where = f"Paste it after `{action.agent_var}` is defined"
+        else:
+            code += f"# then: Agent(..., before_tool_callback={given})"
+            where = "Paste it above your agent"
     elif on_graph:
         code += f'# in place of the line that adds this step now:\ngraph.add_node({_quoted(action.name)}, gated_node(check, {action.node_fn}))'
         where = "Paste it above your graph"
@@ -228,13 +239,19 @@ check = {adapter}({identity}).compile_invariant(Invariant(
     return {"action": action.name, "construct": "Invariant", "where": where, "install": install, "example": code}
 
 
+def _and(names: list[str]) -> str:
+    return " and ".join([", ".join(names[:-1]), names[-1]] if len(names) > 1 else names)
+
+
 def _found(total: int, steps: bool) -> str:
     return "We found at least " + (f"{_many(total, 'action')} this agent can take" if steps else f"{_many(total, 'tool')} your AI can use")
 
 
-def _headline(frameworks: list[str], counts: dict[str, int], steps: bool, matter: int, recognised: int, unmatched: int) -> str:
-    built = f"Built with {' and '.join(frameworks)}. " if frameworks else ""
+def _headline(frameworks: list[str], counts: dict[str, int], steps: bool, matter: int, recognised: int, unmatched: int, unread: int, not_yet: list[str]) -> str:
+    built = f"Built with {_and(frameworks)}. " if frameworks else ""
     total = sum(counts.values())
+    if not total and not_yet and not frameworks:
+        return f"This looks like {'an' if not_yet[0][0] in 'AEIO' else 'a'} {_and(not_yet)} project. This version can't read {'it' if len(not_yet) == 1 else 'them'} yet, so we can't tell you what it can do."
     if not total:
         return built + "We didn't find any actions we recognise. That doesn't mean there aren't any."
     parts = [f"{n} {GROUPS[g][n > 1]}" for g, n in counts.items() if n]
@@ -243,13 +260,17 @@ def _headline(frameworks: list[str], counts: dict[str, int], steps: bool, matter
         text += " This project pauses for a person, but we couldn't tell which actions that covers."
     elif recognised:
         text += " We recognised a check in front of " + ("the one that matters." if matter == 1 else f"{'all ' if recognised == matter else f'{recognised} of the '}{matter} that matter.")
+    if unread and not unmatched:
+        text += " Something runs before each tool, but we couldn't read what it checks."
     return text
 
 
-def _ask(matter: int, recognised: int, unmatched: int, you_decide: int) -> str:
+def _ask(matter: int, recognised: int, unmatched: int, unread: int, you_decide: int) -> str:
     """The question to leave the reader with. We ask, because the code can't prove that a check is missing."""
     if unmatched:
         return "Do you know which ones?"
+    if unread and recognised + unread >= matter:
+        return "Do you know what it checks?"
     if matter > recognised:
         return "Do you know what has to be true before " + ("it runs?" if matter == 1 else "each one runs?")
     if matter:
@@ -275,7 +296,9 @@ def build_report(scan: "DecisionScan") -> dict[str, Any]:
     counts = {g: sum(a.group == g for a in actions) for g in GROUPS}
     matter = [a for a in actions if a.group in MATTERS]
     recognised = sum(check_seen(a)["kind"] not in {"not_recognised", "cannot_match"} for a in matter)
-    unmatched = sum(check_seen(a)["kind"] == "cannot_match" for a in matter or actions)
+    unsure = [a for a in matter or actions if check_seen(a)["kind"] == "cannot_match"]
+    unread = sum(all(c.name != "interrupt" for c in a.checks) for a in unsure)  # something runs first, and we couldn't read it
+    unmatched = len(unsure) - unread  # it pauses for a person, and we couldn't tell for what
     notes = list(scan.notes)
     if scan.not_yet:
         notes.append(f"This version can't read {', '.join(scan.not_yet)} code yet, so that part is not in this report.")
@@ -286,6 +309,9 @@ def build_report(scan: "DecisionScan") -> dict[str, Any]:
     others = [_many(count, name if "notebook" in name else f"{name} file") for name, count in sorted(scan.repo.other_languages.items())]
     if others:
         notes.append(f"Only Python files were read. Not read: {', '.join(others)}.")
+    if scan.repo.yaml_agents and ADK in scan.frameworks:
+        count = len(scan.repo.yaml_agents)
+        notes.append(f"{_many(count, 'agent is', 'agents are')} written in YAML (`{scan.repo.yaml_agents[0]}`{f' and {count - 1} more' if count > 1 else ''}). We read Python only, so {'its' if count == 1 else 'their'} tools are not in this report.")
     if scan.repo.left_out:
         folders = ", ".join(f"`{f}` ({_many(n, 'Python file')})" for f, n in list(scan.repo.left_out.items())[:3])
         notes.append(f"Not read, because folders with this name usually hold generated files: {folders}. If yours holds agent code, scan that folder by itself.")
@@ -307,8 +333,8 @@ def build_report(scan: "DecisionScan") -> dict[str, Any]:
         "project": {"name": scan.root.stem if scan.root.is_file() else scan.root.name, "frameworks": scan.frameworks, "language": "Python", "files_read": len(scan.repo.modules)},
         "overview": {
             "found": _found(len(actions), any(a.node_fn for a in actions)),
-            "headline": NO_PYTHON if not scan.repo.modules else _headline(scan.frameworks, counts, any(a.node_fn for a in actions), len(matter), recognised, unmatched),
-            "question": _ask(len(matter), recognised, unmatched, counts["you_decide"]),
+            "headline": NO_PYTHON if not scan.repo.modules else _headline(scan.frameworks, counts, any(a.node_fn for a in actions), len(matter), recognised, unmatched, unread, scan.not_yet),
+            "question": _ask(len(matter), recognised, unmatched, unread, counts["you_decide"]),
             "ai_models": find_models(scan),
             "actions": len(actions), **counts, "that_matter": len(matter), "that_matter_with_a_check_we_recognised": recognised, "pauses_we_could_not_match": unmatched > 0,
             "ai_calls": len(calls), "ai_calls_that_decide": sum(a.role == "decides" for a in calls),
@@ -353,7 +379,7 @@ def _model_line(report: dict[str, Any]) -> str:
     if not models:
         if not report["overview"]["ai_calls"]:
             return "None found"
-        default = {OPENAI: "the SDK's default model", CREWAI: "the `MODEL` setting, or CrewAI's default"}
+        default = {OPENAI: "the SDK's default model", CREWAI: "the `MODEL` setting, or CrewAI's default", ADK: "ADK's default model"}
         used = [default[f] for f in report["project"]["frameworks"] if f in default]
         return "Not named in the code" + (f", so it uses {used[0]}" if used else "")
     shown = []
