@@ -58,8 +58,8 @@ You don't need VSL to run a scan. Adding checks is a separate step: each link in
 
 | Framework | `x-verba scan` | Add checks with |
 |---|---|---|
-| LangGraph | Python | [Python](https://github.com/supersemantics/VSL-Langgraph), [TypeScript](https://github.com/supersemantics/VSL-Langgraphjs) |
-| LangChain | Python | [Python](https://github.com/supersemantics/VSL-LangChain) |
+| LangGraph | Python, TypeScript | [Python](https://github.com/supersemantics/VSL-Langgraph), [TypeScript](https://github.com/supersemantics/VSL-Langgraphjs) |
+| LangChain | Python, TypeScript | [Python](https://github.com/supersemantics/VSL-LangChain) |
 | OpenAI Agents SDK | Python | [Python](https://github.com/supersemantics/vsl-openai-agents) |
 | CrewAI | Python | [Python](https://github.com/supersemantics/vsl-crewai) |
 | Google ADK | Python | [Python](https://github.com/supersemantics/vsl-google-adk) |
@@ -86,7 +86,7 @@ The report names the kind of check. It doesn't grade it.
 
 - **It can miss things.** It says "at least" because an action built in an unusual way may not show up.
 - **It often misses home-made approval steps.** That's why it asks "What stops this if the AI is wrong?" and never says a check is missing.
-- **It reads Python files only.** Notebooks and other languages are counted in the report, not read. Google ADK agents written in YAML are mentioned in a note.
+- **It reads Python, and TypeScript or JavaScript that uses LangGraph or LangChain.** Notebooks and other languages are counted in the report, not read. Google ADK agents written in YAML are mentioned in a note.
 - **It can get a kind wrong.** Every line links to a place in the code, so look before you act on it.
 - **It reads code. It doesn't watch the agent run,** and it isn't a security scan or proof of compliance.
 
@@ -98,7 +98,7 @@ A log tells you what went wrong. By then, the money has moved or the file is gon
 
 ## Coming from 0.8.2 or earlier?
 
-`scan` now gives the report described here. The Gamma score is gone, and so are the `qa`, `forensics`, `prompt` and `compile` commands. JavaScript, TypeScript, Go, Rust and C# aren't read for now. If you need the old commands, stay on the old version: `pip install "x-verba==0.8.2"`.
+`scan` now gives the report described here. The Gamma score is gone, and so are the `qa`, `forensics`, `prompt` and `compile` commands. Go, Rust and C# aren't read for now, and TypeScript and JavaScript are read only when they use LangGraph or LangChain. If you need the old commands, stay on the old version: `pip install "x-verba==0.8.2"`.
 
 ## Help us make it better
 
@@ -113,7 +113,7 @@ pip install -e ".[test]"
 pytest
 ```
 
-The report is built by `x_verba/decision_scan.py` (reads the code) and `x_verba/decision_report.py` (writes the words). Please add a test with every change.
+The report is built by `x_verba/decision_scan.py` (reads the code), `x_verba/typescript.py` (turns TypeScript into the same form, so every rule works for both) and `x_verba/decision_report.py` (writes the words). Please add a test with every change.
 
 **Build with us.** VSL-Core, its adapters and the [Free Scan website](https://github.com/supersemantics/X-VERBA-Free-Scan) are open source too: [github.com/supersemantics](https://github.com/supersemantics).
 

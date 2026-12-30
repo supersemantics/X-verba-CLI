@@ -1,4 +1,4 @@
-"""Find an agent's actions and decision points by reading its Python code.
+"""Find an agent's actions and decision points by reading its code.
 
 An action is something the agent does: a tool call or an AI call. A decision
 point is an action that matters (it changes something outside the agent, can't
@@ -18,11 +18,15 @@ import copy
 import io
 import os
 import re
+import sys
+import threading
 import tokenize
 import warnings
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
+
+from . import typescript
 
 
 SKIP_DIRS = {
@@ -32,8 +36,7 @@ SKIP_DIRS = {
 TEST_DIRS = {"test", "tests", "testing", "__tests__"}
 MAX_FILE_BYTES = 1_000_000
 OTHER_LANGUAGES = {
-    ".ts": "TypeScript", ".tsx": "TypeScript", ".js": "JavaScript", ".jsx": "JavaScript",
-    ".mjs": "JavaScript", ".cs": ".NET", ".hs": "Haskell", ".go": "Go", ".rs": "Rust", ".java": "Java", ".kt": "Kotlin",
+    **typescript.SUFFIXES, ".cs": ".NET", ".hs": "Haskell", ".go": "Go", ".rs": "Rust", ".java": "Java", ".kt": "Kotlin",
     ".ipynb": "Jupyter notebook",
 }
 MAYBE_CODE = {"build", "dist", "env"}  # usually generated files or a virtual environment, but a project may keep code there
@@ -46,6 +49,7 @@ NOT_YET = {
     "bedrock_agentcore": "AWS Bedrock AgentCore", "rclpy": "ROS 2",
     "agent_os": "Microsoft Agent Governance Toolkit", "autogen": "AutoGen", "autogen_agentchat": "AutoGen",
     "autogen_core": "AutoGen", "autogen_ext": "AutoGen",
+    **{f"npm:{package}": f"{name} (TypeScript)" for package, name in typescript.NOT_YET.items()},
 }
 OPENAI_NAMES = {
     "Agent", "Runner", "function_tool", "handoff", "FunctionTool", "WebSearchTool",
@@ -96,6 +100,9 @@ class Module:
     stars: list[str] = field(default_factory=list)  # `from tools import *`
     later: Optional[dict[str, list[ast.AST]]] = None  # `tools.append(x)` and `tools += [x]`, by the name of the list
     nodes: list[ast.AST] = field(default_factory=list)  # every node, walked once: walking again is the slow part
+    language: str = "Python"
+    default: str = ""  # TypeScript: what `export default` stands for
+    renamed: dict[str, str] = field(default_factory=dict)  # TypeScript: export { a as b }
 
 
 @dataclass
@@ -109,6 +116,9 @@ class Function:
     def params(self) -> list[str]:
         a = self.node.args
         found = []
+        fields = getattr(self.node, "fields", None)  # TypeScript hands over one object: `({ orderId, amount }) => ...`
+        if fields is not None:
+            return [f for f in fields if f not in {"state", "config", "runtime", "messages"}]
         for arg in [*a.posonlyargs, *a.args, *a.kwonlyargs]:
             note = written(arg.annotation)
             if arg.arg in {"self", "cls", "ctx", "context", "config", "runtime", "state", "wrapper", "tool_context", "callback_context", "input_stream"}:
@@ -198,6 +208,8 @@ def verb_effect(name: str) -> str:
         return "reads"
     if parts[0] in {"record", "log"} and set(parts) & {"trade", "payment", "order", "sale", "transaction", "expense", "invoice", "booking"}:
         return "changes"
+    if parts[0] == "call" and set(parts[1:]) & {"model", "llm", "agent", "ai", "openai", "gpt", "claude", "gemini"}:
+        return "unsure"  # call_model asks the AI; it rings nobody
     if parts[0] in {"run", "execute"} and any(w in READ_VERBS for w in parts[1:]):
         return "reads"  # run_check, execute_search
     if parts[0] in CHANGE_VERBS:
@@ -219,6 +231,29 @@ def asks_a_person(name: str) -> bool:
     if "approval" in parts:
         return parts[0] in {"request", "ask", "seek"} or (parts[0] in {"create", "send", "raise", "open"} and "request" in parts)
     return parts[0] in {"escalate", "transfer", "handoff", "ask"} and bool(set(parts) & {"human", "person", "supervisor"})
+
+
+def with_room(work: Callable[[], Any]) -> Any:
+    """Run `work` with a bigger stack. Before Python 3.11, code nested very deeply could crash Python itself instead of raising RecursionError."""
+    result: list[Any] = []
+    failed: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            result.append(work())
+        except BaseException as error:
+            failed.append(error)
+
+    before = threading.stack_size(64 * 1024 * 1024)
+    try:
+        thread = threading.Thread(target=run)
+        thread.start()
+    finally:
+        threading.stack_size(before)
+    thread.join()
+    if failed:
+        raise failed[0]
+    return result[0]
 
 
 def written(node: Optional[ast.AST]) -> str:
@@ -291,18 +326,24 @@ class Repo:
         self.unreadable: dict[str, str] = {}  # file -> why
         self.left_out: dict[str, int] = {}  # folder we skipped -> Python files in it
         self.skipped_tests = 0
+        self.packages: set[str] = set()  # folders with a package.json
         self.other_languages: dict[str, int] = {}
         self.yaml_models: list[tuple[str, int, str]] = []  # CrewAI names models in agents.yaml
         self._own: Optional[str] = None
+        self.named_only: set[str] = set()  # frameworks named in TypeScript files we don't read
         self.yaml_agents: list[str] = []  # Google ADK also lets you write a whole agent in YAML
         self.methods: dict[str, list[Function]] = {}
         self._walk(include_tests)
-        self.by_dotted = {m.dotted: m for m in self.modules}
+        self.by_dotted = {m.dotted: m for m in self.modules if m.language == "Python"}
+        self.scripts = {m.dotted: m for m in self.modules if m.language != "Python"}
+        typescript.link(self)
 
     def _walk(self, include_tests: bool) -> None:
         single = self.root.is_file()
         walker = [(str(self.root.parent), [], [self.root.name])] if single else os.walk(self.root)
         base = self.root.parent if single else self.root
+        scripts: list[tuple[Path, str, bool]] = []
+        packages: set[str] = set()
         for folder, dirs, files in walker:
             relative = Path(folder).relative_to(base)
             for name in MAYBE_CODE & set(dirs):
@@ -316,7 +357,13 @@ class Repo:
                 path = Path(folder) / file
                 if path.is_symlink():
                     continue
-                if path.suffix in OTHER_LANGUAGES and not in_tests and not file.endswith(".d.ts"):
+                if file == "package.json":
+                    packages.add(relative.as_posix())
+                if path.suffix in typescript.SUFFIXES:
+                    if not re.search(r"\.d\.[cm]?ts$|\.min\.", file) and not set(relative.parts) & typescript.SKIP_DIRS:
+                        scripts.append((path, (relative / file).as_posix(), in_tests or typescript.is_test(file)))
+                    continue
+                if path.suffix in OTHER_LANGUAGES and not in_tests:
                     language = OTHER_LANGUAGES[path.suffix]
                     self.other_languages[language] = self.other_languages.get(language, 0) + 1
                 if re.match(r"(root_)?(agents?|crew|llm).*\.ya?ml$", file) and not in_tests:
@@ -328,6 +375,42 @@ class Repo:
                     self.skipped_tests += 1
                     continue
                 self._parse(path, (relative / file).as_posix())
+        self.packages = packages
+        self._scripts(scripts, packages, include_tests or single)
+
+    def _scripts(self, found: list[tuple[Path, str, bool]], packages: set[str], include_tests: bool) -> None:
+        """Read the TypeScript packages that hold an agent. Most Python projects have a website next to them: that is only counted."""
+        sources: dict[str, tuple[str, bytes]] = {}  # file -> its package, its text
+        wanted: set[str] = set()
+        names = {file for _, file, _ in found}
+        for path, file, is_test in found:
+            stem, _, suffix = file.rpartition(".")
+            if "js" in suffix and (f"{stem}.ts" in names or f"{stem}.tsx" in names):
+                continue  # made from the TypeScript file next to it
+            home = next((str(p.as_posix()) for p in Path(file).parents if p.as_posix() in packages), "")
+            try:
+                raw = path.read_bytes() if path.stat().st_size <= MAX_FILE_BYTES else b""
+            except OSError:
+                self.unreadable[file] = "couldn't be opened"
+                continue
+            if not raw and path.stat().st_size:
+                self.unreadable[file] = "too large"
+                continue
+            if is_test and not include_tests:
+                self.skipped_tests += 1
+                continue
+            sources[file] = (home, raw)
+            if typescript.WORTH_READING.search(raw):
+                wanted.add(home)
+        for file, (home, raw) in sources.items():
+            if home in wanted:
+                self._parse_script(file, raw)
+                continue
+            language = typescript.SUFFIXES["." + file.rpartition(".")[2]]
+            self.other_languages[language] = self.other_languages.get(language, 0) + 1
+            self.named_only |= {f"{typescript.NOT_YET[m[1].decode()]} (TypeScript)" for m in typescript.NAMES_NOT_YET.finditer(raw)}
+        if not wanted:
+            self.skipped_tests -= sum(t for _, _, t in found) if not include_tests else 0
 
     def _yaml_models(self, path: Path, relative: str) -> None:
         try:
@@ -359,8 +442,28 @@ class Repo:
             self.unreadable[relative] = self._reason(error)
             return
         dotted = relative[:-3].replace("/", ".")
-        module = Module(relative, dotted[:-9] if dotted.endswith(".__init__") else dotted, tree)
-        module.nodes.append(tree)
+        self._index(Module(relative, dotted[:-9] if dotted.endswith(".__init__") else dotted, tree), relative.endswith("__init__.py"))
+
+    def _parse_script(self, relative: str, raw: bytes) -> None:
+        limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(max(limit, 3000))  # a graph written as one long chain is nested as deep as it is long
+        try:
+            reader = typescript.Reader(raw, relative)
+            tree = with_room(reader.module)
+        except (RecursionError, MemoryError) as error:
+            self.unreadable[relative] = self._reason(error)
+            return
+        except Exception:  # code the parser could only half read must not cost the reader the whole report
+            self.unreadable[relative] = "a syntax we don't know"
+            return
+        finally:
+            sys.setrecursionlimit(limit)
+        self._index(Module(relative, typescript.dotted_path(relative), tree, language=typescript.SUFFIXES["." + relative.rpartition(".")[2]],
+                           default=reader.default, renamed=reader.renamed), reader.is_index and "/" in relative)
+
+    def _index(self, module: Module, is_folder: bool) -> None:
+        """Write down what a file imports, defines and assigns."""
+        module.nodes.append(module.tree)
         for parent in module.nodes:  # grows as we go, in the same order as ast.walk
             for child in ast.iter_child_nodes(parent):
                 module.parents[child] = parent
@@ -374,7 +477,7 @@ class Repo:
             elif isinstance(node, ast.ImportFrom):
                 source = node.module or ""
                 if node.level:
-                    package = module.dotted.split(".") if relative.endswith("__init__.py") else module.dotted.split(".")[:-1]
+                    package = module.dotted.split(".") if is_folder else module.dotted.split(".")[:-1]
                     package = package[: len(package) - node.level + 1]
                     source = ".".join([*package, *([source] if source else [])])
                 for alias in node.names:
@@ -429,6 +532,8 @@ class Repo:
         """The project file behind an import. With several `tools.py`, the one closest to `near`."""
         if not dotted:
             return None
+        if near is not None and near.language != "Python":
+            return self._script(dotted, near)
         if near is not None:  # `from tools import X` run from its own folder, or from a folder above it
             folder = near.dotted.split(".")[:-1]
             while folder:
@@ -443,6 +548,23 @@ class Repo:
         if not matches and rest and first in {self.root.name, self._own_name()}:  # the folder we were given is itself the package
             return self.find_module(rest, near)
         return matches[0] if len(matches) == 1 else None
+
+    def _script(self, dotted: str, near: Module) -> Optional[Module]:
+        if dotted.startswith("npm:"):
+            return None
+        if dotted in self.scripts:
+            return self.scripts[dotted]
+        matches = [m for name, m in self.scripts.items() if name.endswith("." + dotted)]  # `@/tools/refund`
+        package = max((p for p in self.packages if p != "." and near.path.startswith(p + "/")), key=len, default="")
+        package = package.replace(".", "_").replace("/", ".") + "." if package else ""
+
+        def fit(module: Module) -> tuple[bool, int]:
+            base = module.dotted[: -len(dotted)]  # "web.src." when `@/types` is web/src/types.ts
+            if near.dotted.startswith(base) and base.startswith(package):
+                return True, -len(base)  # the project's own src/types, not a types.ts next to us
+            return False, len(os.path.commonprefix([module.dotted.split("."), near.dotted.split(".")]))
+
+        return max(matches, key=fit, default=None)
 
     def _own_name(self) -> str:
         """The name a project imports itself by, when its folder is called something else (a download, a renamed copy)."""
@@ -500,6 +622,13 @@ class Repo:
                 if name in values:
                     return values[name], module
         source = module.imports.get(name) or (self._starred(module, name) if module.stars else "")
+        head, _, rest = name.partition(".")
+        if not source and rest and module.language != "Python" and head in module.imports:  # Steps.REFUND, kept in another file
+            source = f"{module.imports[head]}.{rest}"
+            whole = self.find_module(module.imports[head], module)
+            home, _, original = module.imports[head].rpartition(".")
+            other, inside = (whole, rest) if whole is not None else (self.find_module(home, module), f"{original}.{rest}")
+            return self.assigned(other, None, inside) if other is not None and other is not module else (None, module)
         if source and "." in source:
             home, _, original = source.rpartition(".")
             other = self.find_module(home, module)
@@ -517,6 +646,8 @@ class Repo:
 
     def string(self, module: Module, node: Optional[ast.AST]) -> Optional[str]:
         value, module = self.value(module, node)
+        if isinstance(value, ast.BoolOp) and isinstance(value.op, ast.Or):  # options.name || "refund"
+            return next((text for v in value.values if (text := self.string(module, v))), None)
         if isinstance(value, ast.JoinedStr):
             parts = [self.string(module, v.value if isinstance(v, ast.FormattedValue) else v) for v in value.values]
             return "".join(p for p in parts if p) if all(p is not None for p in parts) else None
@@ -610,14 +741,19 @@ class Repo:
                 if current is not None:
                     return module.functions.get(f"{current.name}.{method}")
             source = self.origin(module, node)
+            if not source and module.language != "Python":  # const handlers = { refund: async () => ... }
+                held, home = self.assigned(module, node, name)
+                if isinstance(held, ast.Name):
+                    return self.function(home, held, held)
             if not source:
-                same = self.methods.get(method, [])
+                same = [f for f in self.methods.get(method, []) if (f.module.language == "Python") == (module.language == "Python")]
                 return same[0] if len(same) == 1 and method not in COMMON_METHODS else None
         for _ in range(5):
             home, _, original = source.rpartition(".")
             other = self.find_module(home, module) if home else None
             if other is None or other is module:
                 return None
+            original = other.renamed.get(original, original)
             found = other.functions.get(original)
             source = other.imports.get(original, "") or self._starred(other, original)
             if found is not None or not source:
@@ -740,6 +876,9 @@ class Repo:
             yield from self.items(module, node.right, depth - 1)
         elif isinstance(node, ast.Await):
             yield from self.items(module, node.value, depth - 1)
+        elif module.language != "Python" and (parts := typescript.parts_of(self, module, node)) is not None:
+            for part, home in parts:
+                yield from self.items(home, part, depth - 1)
         elif isinstance(node, ast.Call) and dotted_name(node.func).split(".")[-1] in {"list", "gate_tools", "tuple"} and node.args:
             yield from self.items(module, node.args[0], depth - 1)
         elif isinstance(node, ast.Call):  # a list some other code makes
@@ -820,6 +959,7 @@ class Effects:
             same |= {n for n, v in module.assigns.get(function.node, {}).items()
                      if isinstance(v, ast.Attribute) and (root_name(v) in params | same or (root_name(v) in top and root_name(v) not in local))}
         session = self._session(function)
+        adds = {"append", "add", "pop", "remove", "insert", "update", "clear"} | ({"set", "delete", "splice", "shift", "unshift"} if module.language != "Python" else set())
         for node in own_nodes(function.node):
             if isinstance(node, ast.Call):
                 effect = self.call(module, node, params)
@@ -828,9 +968,10 @@ class Effects:
                     continue
                 name = dotted_name(node.func)
                 root = root_name(node.func)
-                if (name.split(".")[-1] in {"append", "add", "pop", "remove", "insert", "update", "clear"}
+                if (name.split(".")[-1] in adds
                         and root in top and root not in local and not isinstance(node.func, ast.Name)):
-                    found.append(Effect("state", f"`{root}` changes", node.lineno, strong=False))
+                    if module.language == "Python" or not typescript.KEPT.search(root):
+                        found.append(Effect("state", f"`{root}` changes", node.lineno, strong=False))
                     continue
                 inner = self.repo.function(module, node.func, node)
                 if inner is not None and not self._keeps_records(inner):
@@ -872,10 +1013,13 @@ class Effects:
         """Writing a log or an audit trail is not an action. Recording a trade is."""
         if set(words(function.name)) & BUSINESS:
             return False
-        return bool(re.match(r"_*(log|record|audit|trace|track|emit|debug|print)(_|$)", function.name)
+        name = function.name if function.module.language == "Python" else typescript.snake(function.name)
+        return bool(re.match(r"_*(log|record|audit|trace|track|emit|debug|print)(_|$)", name)
                     or set(words(function.module.dotted)) & {"ledger", "audit", "logging", "logger", "telemetry", "tracing"})
 
     def call(self, module: Module, node: ast.Call, params: set[str]) -> Optional[Effect]:
+        if module.language != "Python":
+            return typescript.effect_of(self, module, node, params)
         name = dotted_name(node.func)
         last = name.split(".")[-1]
         origin = self.repo.origin(module, node.func)
@@ -970,7 +1114,7 @@ class Effects:
                 continue
             name, owner = node.func.attr, set(words(owner_name(node)))
             parts = words(name)
-            if not parts or name[:1].isupper():
+            if not parts or name[:1].isupper() or typescript.everyday(self.repo, module, node):
                 continue
             if owner & {"session", "db"} and name in {"add", "add_all", "merge", "flush"}:
                 return name
@@ -1018,7 +1162,8 @@ OUTSIDE = {  # ready-made tools from other libraries
                   "GmailSendMessage": SENDS, "GmailCreateDraft": ("changes", "writes an email draft", "external_side_effect"), "SlackSendMessage": SENDS,
                   "SlackScheduleMessage": SENDS, "RequestsPostTool": ("changes", "HTTP POST", "external_side_effect"),
                   "RequestsPutTool": ("changes", "HTTP PUT", "external_side_effect"), "RequestsPatchTool": ("changes", "HTTP PATCH", "external_side_effect"),
-                  "RequestsDeleteTool": ("changes", "HTTP DELETE", "irreversible")},
+                  "RequestsDeleteTool": ("changes", "HTTP DELETE", "irreversible"),
+                  **typescript.READY_MADE},
 }
 TOOLKITS: dict[str, dict[str, tuple[str, str, str]]] = {  # the tools in a set that change something
     "FileManagementToolkit": {"write_file": WRITES, "file_delete": ("changes", "deletes files", "irreversible"), "move_file": WRITES, "copy_file": WRITES},
@@ -1028,6 +1173,7 @@ TOOLKITS: dict[str, dict[str, tuple[str, str, str]]] = {  # the tools in a set t
     "RequestsToolkit": {"requests_post": ("changes", "HTTP POST", "external_side_effect"), "requests_put": ("changes", "HTTP PUT", "external_side_effect"),
                         "requests_patch": ("changes", "HTTP PATCH", "external_side_effect"), "requests_delete": ("changes", "HTTP DELETE", "irreversible")},
     "PlayWrightBrowserToolkit": {"click_element": ("changes", "clicks in a browser", "external_side_effect")},
+    "SqlToolkit": {"query-sql": ANY_SQL},  # LangChain for TypeScript
 }
 MCP_SOURCES = {"load_mcp_tools", "MCPServerAdapter", "MultiServerMCPClient"}
 GUARD_WORDS = {"guard", "guardrail", "guardrails", "policy", "compliance", "validate", "validation", "approval", "permission", "permissions", "authorize", "authorise", "moderation"}
@@ -1040,12 +1186,15 @@ CONSTRUCTS = {
 CHAT_MODEL = re.compile(r"^(Chat[A-Z]\w*|AzureChat\w+|init_chat_model|LLM)$")
 MODEL_CALLS = {"invoke", "ainvoke", "stream", "astream", "batch", "abatch", "call", "acall"}
 MODEL_WRAPPERS = {"bind_tools", "with_structured_output", "bind", "with_config", "with_retry", "with_fallbacks"}
-AGENT_BUILDERS = {"create_react_agent", "create_agent", "create_tool_calling_agent", "create_openai_tools_agent", "create_supervisor", "create_swarm"}
+ANSWERS = re.compile(r"approv|confirm|accept|reject|allow|den(y|ied)|\byes\b|proceed|decision|consent|authori[sz]", re.I)  # words of a yes or no, not of a request for data
+AGENT_BUILDERS = {"create_react_agent", "create_agent", "create_tool_calling_agent", "create_openai_tools_agent", "create_supervisor", "create_swarm", "create_deep_agent"}
+DEEP_TOOLS = {"write_todos", "ls", "read_file", "write_file", "edit_file", "glob", "grep", "execute", "task"}  # every deep agent has these
 
 
-# A step that calls one of these waits for a person: LangGraph's `interrupt(...)`, and `yield RequestInput(...)` in a Google ADK workflow.
-PAUSES = {"langgraph.types.interrupt", "google.adk.events.RequestInput", "google.adk.events.request_input.RequestInput"}
+# A step that calls one of these waits for a person: LangGraph's `interrupt(...)` and `raise NodeInterrupt(...)`, and `yield RequestInput(...)` in a Google ADK workflow.
+PAUSES = {"langgraph.types.interrupt", "langgraph.errors.NodeInterrupt", "google.adk.events.RequestInput", "google.adk.events.request_input.RequestInput"}
 GENERIC = {"create", "set", "add", "run", "open", "start", "execute", "write", "save", "close", "apply", "insert"}
+BUILDS_THE_GRAPH = {"add_node", "add_edge", "add_conditional_edges", "add_sequence", "set_entry_point", "set_finish_point", "set_conditional_entry_point"}
 PLAIN_ACTS = {"send", "refund", "pay", "transfer", "publish", "purchase", "buy", "sell", "withdraw"}
 
 
@@ -1126,7 +1275,9 @@ class DecisionScan:
         if LANGGRAPH in found:
             found.discard(LANGCHAIN)  # LangGraph agents use LangChain's tools and models
         self.frameworks = [f for f in (LANGGRAPH, LANGCHAIN, OPENAI, CREWAI, ADK) if f in found]
-        self.not_yet = sorted(later)
+        self.not_yet = sorted(later | self.repo.named_only)
+        builds = {m.language for m in self.repo.modules if any(re.match(r"(langgraph|langchain\w*|crewai|google\.adk|agents)\b", s) for s in m.sources)}
+        self.languages = sorted(builds or {m.language for m in self.repo.modules})
 
     def _from_openai_agents(self, module: Module, source: str) -> bool:
         parts = source.split(".")
@@ -1186,6 +1337,8 @@ class DecisionScan:
                     target = item.targets[0] if isinstance(item, ast.Assign) else item.target
                     if dotted_name(target) == "name":
                         name = text_of(item.value) or name
+            if run is not None and module.language != "Python":
+                typescript.learn_fields(self.repo, module, run.node, next((i.value for i in node.body if isinstance(i, ast.Assign) and dotted_name(i.targets[0]) == "self.schema"), None))
             action = self._add_tool(name, module, node.lineno, self._tool_framework(base) or self._main(), run)
             if of_adk:
                 adk.read_tool_class(self, module, node, action)
@@ -1198,13 +1351,43 @@ class DecisionScan:
             origin = self.repo.library(module, node.func)
             last = origin.split(".")[-1]
             wrapped = None
+            if last == "create_retriever_tool" and self._tool_framework(origin):
+                given = keyword(node, "name") or (node.args[1] if len(node.args) > 1 else None)
+                options = self.repo.value(module, given)[0]
+                if isinstance(options, ast.Dict):
+                    given = next((v for k, v in zip(options.keys, options.values) if text_of(k) == "name"), None)
+                self.tools[id(node)] = self._outside(self.repo.string(module, given) or "Document search", ("reads", "only searches your documents", ""), module, node.lineno, self._tool_framework(origin))
+                continue
             if last in {"function_tool"} and node.args and origin.startswith("agents."):
                 wrapped = node.args[0]
             elif last in {"from_function", "StructuredTool", "Tool", "FunctionTool", "LongRunningFunctionTool"} and self._tool_framework(origin):
                 wrapped = keyword(node, "func", "coroutine", "on_invoke_tool") or (node.args[0] if node.args else None)
+            if wrapped is None and module.language != "Python" and last == "StructuredTool" and (label := self.repo.string(module, keyword(node, "name"))):
+                self.tools[id(node)] = self._outside(label, ("unsure", "its code runs somewhere else, such as the user's browser", ""), module, node.lineno, self._tool_framework(origin))
             if wrapped is None or module.parents.get(node) in functions:
                 continue
             function = self.repo.function(module, wrapped, node)
+            if module.language != "Python":
+                label = self.repo.string(module, keyword(node, "name"))
+                if label is None and keyword(node, "name") is not None and (made := typescript.handed_in(self.repo, module, node, wrapped)):
+                    for label, code, home, line in made:
+                        if code is None:
+                            action = self._judged(label, home, line, self._tool_framework(origin))
+                            action.why = "we couldn't read its code" if action.effect == "unsure" else action.why
+                        else:
+                            action = self.tools.get(id(code.node)) or self._add_tool(label, home, line, self._tool_framework(origin), code)
+                        self.tools.setdefault(id(node), action)
+                    continue
+                if label is None and keyword(node, "name") is not None and function is None:
+                    label = "tool named while the program runs"
+                if label is None and keyword(node, "name") is not None and function is not None and re.fullmatch(r"func|fn\d+_\d+", function.name):
+                    label = "tool named while the program runs"
+                if function is None and label:
+                    self.tools[id(node)] = self._outside(label, ("unsure", "we couldn't read its code", ""), module, node.lineno, self._tool_framework(origin))
+                elif function is not None and id(function.node) not in self.tools:
+                    typescript.learn_fields(self.repo, module, function.node, keyword(node, "schema"))
+                    self.tools[id(node)] = self._add_tool(label or function.name, module, node.lineno, self._tool_framework(origin), function)
+                continue
             if function is None or id(function.node) in self.tools:
                 continue
             name = self.repo.string(module, keyword(node, "name", "name_override")) or function.name
@@ -1287,6 +1470,8 @@ class DecisionScan:
             action.effect, action.why = "unsure", soft[0].detail
         elif function and (outside := self.effects.acts_outside(function)):
             action.effect, action.why = "unsure", f"calls `{outside}`"
+        elif function and (handed := self._handed(function)):
+            action.effect, action.why = "unsure", f"calls `{handed}`, and we couldn't see what that does"
         elif noted and all(".actions." in e.detail for e in noted):
             action.effect, action.why = "reads", "only steers the run"
         elif noted and by_name != "reads":
@@ -1297,6 +1482,8 @@ class DecisionScan:
             action.effect, action.why = "reads", "only reads"
         else:
             action.effect, action.why = "unsure", "the code and the name don't say"
+        if (action.effect == "reads" or action.why == "the code and the name don't say") and function and (given := self._hands_code_on(function)):
+            action.effect, action.why = "unsure", given
         if not strong and {"tools", "tool"} & set(words(action.name)) and not set(words(action.name)) - {"execute", "run", "call", "use", "invoke", "tools", "tool", "node"}:
             action.effect, action.why = "unsure", "runs tools that are chosen while the program runs"
         if asks_a_person(action.name) and not any(e.kind == "money" for e in strong):
@@ -1314,6 +1501,17 @@ class DecisionScan:
     @staticmethod
     def _last(call: ast.Call) -> str:
         return dotted_name(call.func).split(".")[-1] or getattr(call.func, "attr", "")
+
+    def _hands_code_on(self, function: Function) -> str:
+        """`executeInSandbox(code)`: the AI writes the code, and something we can't judge runs it."""
+        for call in own_nodes(function.node):
+            if isinstance(call, ast.Call) and {"execute", "run", "exec", "eval", "evaluate", "sandbox"} & set(words(self._last(call))):
+                for given in [*call.args, *[k.value for k in call.keywords]]:
+                    word = given.id if isinstance(given, ast.Name) and given.id in function.params else given.attr if (
+                        isinstance(given, ast.Attribute) and isinstance(given.value, ast.Name) and given.value.id in {a.arg for a in function.node.args.args}) else ""
+                    if word in {"code", "script", "command", "cmd"}:
+                        return f"passes the AI's `{word}` to `{self._last(call)}`"
+        return ""
 
     def _acting_call(self, action: Action) -> Optional[ast.Call]:
         """The call in the tool's own code that does what its name says: `buy_stock(...)` in "Buy Stock Tool"."""
@@ -1342,6 +1540,8 @@ class DecisionScan:
                     continue
                 if isinstance(node.func, ast.Attribute) and root_name(node.func) in function.params:
                     continue
+                if function.module.language != "Python" and typescript.plain(self.repo, function.module, node):
+                    continue
                 return False
         return True
 
@@ -1349,20 +1549,30 @@ class DecisionScan:
         """Tools named in a `tools=[...]` list, adding library tools and plain functions."""
         found = []
         for element, home in self.repo.items(module, tools):
+            label, code = typescript.form_name(self.repo, home, element) if home.language != "Python" else (None, None)
+            if label:
+                tool = self._judged(label, home, element.lineno, framework)
+                if code is not None and tool.function is None:
+                    tool.function, tool.params = code, list(code.params)
+                    self._classify(tool)
+                elif tool.function is None and tool.effect == "unsure":
+                    tool.why = "we couldn't read its code"
+                found.append(tool)
+                continue
             bundle = self._bundle(home, element, framework)
             if bundle is not None:
                 found += bundle
                 continue
             target = element.func if isinstance(element, ast.Call) else element
             function = self.repo.function(home, target, element)
-            known = self.tools.get(id(function.node)) if function else None
+            known = self.tools.get(id(function.node)) if function else self.tools.get(id(element))
             if known is None and isinstance(element, (ast.Name, ast.Attribute)):
                 value, where = self.repo.value(home, element)
                 if isinstance(value, ast.Call):
                     element, home, target = value, where, value.func
                     inner = keyword(value, "func", "coroutine") or (value.args[0] if value.args else None)
                     function = self.repo.function(where, inner, value) if inner is not None else None
-                    known = self.tools.get(id(function.node)) if function else None
+                    known = self.tools.get(id(function.node)) if function else self.tools.get(id(value))
             if known is None and isinstance(target, (ast.Name, ast.Attribute)):
                 label = dotted_name(target).split(".")[-1]
                 known = self.tools.get(id(self._class_named(home, target)[0]))
@@ -1376,7 +1586,7 @@ class DecisionScan:
                     known = next((a for a in self.actions if a.type == "handover" and a.module is home and a.line == element.lineno
                                   and a.target == root_name(element.func)), None)
                     if known is None:
-                        known = Action(self.repo.string(home, keyword(element, "tool_name")) or root_name(element.func), "handover",
+                        known = Action(self.repo.string(home, keyword(element, "tool_name", "name")) or root_name(element.func), "handover",
                                        home, element.lineno, framework, target=root_name(element.func))
                         self.actions.append(known)
                 elif self.repo.origin(home, element.func) and label[:1].isupper():
@@ -1519,20 +1729,13 @@ class DecisionScan:
                     for tool in tools:
                         tool.checks.append(Check("framework", "review", "human_input", f"{module.path}:{node.lineno}", complete=False,
                                                  note="A person reviews the answer, after it has run"))
-            elif last in AGENT_BUILDERS and origin.startswith(("langgraph", "langchain")):
-                tools = self._listed(module, keyword(node, "tools") or (node.args[1] if len(node.args) > 1 else None), self._tool_framework(origin), True)
-                for item, home in self.repo.items(module, keyword(node, "middleware")):
-                    item, home = self.repo.value(home, item)
-                    label = dotted_name(item.func).split(".")[-1] if isinstance(item, ast.Call) else ""
-                    if label in HOSTED:  # middleware that hands the model a tool
-                        given = self._add_tool(label, home, item.lineno, LANGCHAIN, None)
-                        given.effect, given.why, given.kind = HOSTED[label]
-                        tools = [*tools, given]
-                for tool in tools:
-                    tool.host = last
-                self._route(tools, module, node)
-                self._interrupts(module, node, tools, whole_node={"tools"})
-                self._human_middleware(module, node, tools)
+            elif last in AGENT_BUILDERS and origin.startswith(("langgraph", "langchain", "deepagents")):
+                self._built_agent(module, node, node, origin)
+            elif made := self._own_builder(module, node):
+                helper, inside, passed = made
+                tools = self._built_agent(module, node, passed, self.repo.library(helper.module, inside.func))
+                self._interrupts(helper.module, inside, tools, whole_node={"tools"})
+                self._human_middleware(helper.module, inside, tools)
             elif method == "bind_tools" and node.args:
                 self._listed(module, node.args[0], LANGGRAPH if LANGGRAPH in self.frameworks else LANGCHAIN, True)
             elif last == "ToolNode" and origin.startswith("langgraph"):
@@ -1557,6 +1760,43 @@ class DecisionScan:
             for decorator in function.node.decorator_list:
                 if self.repo.origin(module, decorator.func if isinstance(decorator, ast.Call) else decorator).endswith("hooks.before_tool_call"):
                     self._hook(module, function.node)
+
+    def _built_agent(self, module: Module, node: ast.Call, given: ast.Call, origin: str) -> list[Action]:
+        """`create_agent(tools=[...], middleware=[...])`: its tools, and who approves them. `given` holds the settings that reach the builder."""
+        last = origin.split(".")[-1]
+        tools = self._listed(module, keyword(given, "tools") or (given.args[1] if len(given.args) > 1 else None), self._tool_framework(origin), True)
+        for item, home in self.repo.items(module, keyword(given, "middleware")):
+            item, home = self.repo.value(home, item)
+            label = dotted_name(item.func).split(".")[-1] if isinstance(item, ast.Call) else ""
+            if label in HOSTED:  # middleware that hands the model a tool
+                hosted = self._add_tool(label, home, item.lineno, LANGCHAIN, None)
+                hosted.effect, hosted.why, hosted.kind = HOSTED[label]
+                tools = [*tools, hosted]
+        for tool in tools:
+            tool.host = last
+        self._route(tools, module, node)
+        self._interrupts(module, given, tools, whole_node={"tools"})
+        self._human_middleware(module, given, tools)
+        if last == "create_deep_agent":
+            self._deep_agent(module, given, tools)
+        return tools
+
+    def _own_builder(self, module: Module, node: ast.Call) -> Optional[tuple[Function, ast.Call, ast.Call]]:
+        """The project's own `make_agent(tools=[...])`, if what it is given goes on to a builder: the helper, the builder's call in it, and the settings it passes on."""
+        if keyword(node, "tools") is None or (helper := self.repo.function(module, node.func, node)) is None:
+            return None
+        spec = helper.node.args
+        takes = {a.arg for a in [*spec.posonlyargs, *spec.args, *spec.kwonlyargs]}
+        for call in own_nodes(helper.node):
+            if not isinstance(call, ast.Call) or not self.repo.library(helper.module, call.func).startswith(("langgraph", "langchain", "deepagents")):
+                continue
+            if self.repo.library(helper.module, call.func).split(".")[-1] not in AGENT_BUILDERS:
+                continue
+            used = {n.id for part in [*call.args, *(k.value for k in call.keywords)] for n in ast.walk(part) if isinstance(n, ast.Name)}
+            if "tools" in takes & used:
+                passed = ast.Call(func=node.func, args=[], keywords=[k for k in node.keywords if k.arg in takes & used])
+                return helper, call, ast.copy_location(passed, node)
+        return None
 
     def _route(self, tools: list[Action], module: Module, call: ast.AST, checks: Optional[list[Check]] = None) -> None:
         for tool in {id(t): t for t in tools}.values():
@@ -1599,7 +1839,7 @@ class DecisionScan:
 
     def _loose_pauses(self) -> None:
         """If the project pauses for a person and we can't tell what that covers, never say there is no check."""
-        used = {c.where for a in self.actions for c in a.checks if c.construct == "approval"}
+        used = {c.where for a in self.actions for c in a.checks if c.construct in {"approval", "partial"}}
         for module in self.repo.modules:
             for node in module.nodes:
                 if isinstance(node, ast.Call) and self.repo.origin(module, node.func) in PAUSES:
@@ -1656,12 +1896,17 @@ class DecisionScan:
             return value is not None and value is not node and self._is_model(home, value, value, depth - 1)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
             return self._is_model(module, node.left, at, depth - 1) or self._is_model(module, node.right, at, depth - 1)
+        if module.language != "Python" and isinstance(node, (ast.IfExp, ast.BoolOp, ast.Await)):
+            choices = [node.body, node.orelse] if isinstance(node, ast.IfExp) else node.values if isinstance(node, ast.BoolOp) else [node.value]
+            return any(self._is_model(module, choice, at, depth - 1) for choice in choices)
         if isinstance(node, ast.Call):
             last = dotted_name(node.func).split(".")[-1] or getattr(node.func, "attr", "")
             if CHAT_MODEL.match(last) and self.repo.origin(module, node.func):
                 return True
             if last in MODEL_WRAPPERS and isinstance(node.func, ast.Attribute):
                 return self._is_model(module, node.func.value, at, depth - 1)
+            if last == "from" and self.repo.origin(module, node.func).startswith("langchain"):  # RunnableSequence.from([prompt, model])
+                return any(self._is_model(home, item, item, depth - 1) for item, home in self.repo.items(module, node.args[0] if node.args else None))
             function = self.repo.function(module, node.func, node)
             if function is not None:
                 return any(isinstance(n, ast.Return) and self._is_model(function.module, n.value, n, depth - 1) for n in own_nodes(function.node))
@@ -1714,17 +1959,36 @@ class DecisionScan:
             item, home = self.repo.value(home, item)
             if not isinstance(item, ast.Call) or not dotted_name(item.func).endswith("HumanInTheLoopMiddleware"):
                 continue
-            table, where = self.repo.value(home, keyword(item, "interrupt_on") or (item.args[0] if item.args else None))
-            known = {t.name for t in tools}
-            self.pauses[f"{home.path}:{item.lineno}"] = isinstance(table, ast.Dict) and all(self.repo.string(where, k) in known for k in table.keys)
-            if isinstance(table, ast.Dict):
-                for key, value in zip(table.keys, table.values):
-                    if isinstance(value, ast.Constant) and value.value is False:
-                        continue
-                    for tool in {id(t): t for t in tools}.values():
-                        if tool.name == self.repo.string(where, key):
-                            tool.routes[-1]["checks"].append(Check("framework", "approval", "HumanInTheLoopMiddleware", f"{home.path}:{item.lineno}",
-                                                     note="A person approves each one"))
+            self._asked_for(home, keyword(item, "interrupt_on") or (item.args[0] if item.args else None), item.lineno, tools, "HumanInTheLoopMiddleware")
+
+    def _asked_for(self, home: Module, given: Optional[ast.AST], line: int, tools: list[Action], label: str, known: frozenset[str] = frozenset()) -> None:
+        """`{"issue_refund": True}`: the tools a person approves each time."""
+        table, where = self.repo.value(home, given)
+        names = {t.name for t in tools} | known
+        self.pauses[f"{home.path}:{line}"] = isinstance(table, ast.Dict) and all(self.repo.string(where, k) in names for k in table.keys)
+        for key, value in zip(table.keys, table.values) if isinstance(table, ast.Dict) else []:
+            if isinstance(value, ast.Constant) and value.value is False:
+                continue
+            for tool in {id(t): t for t in tools}.values():
+                if tool.name == self.repo.string(where, key):
+                    rule = isinstance(value, ast.Dict) and any(text_of(k) == "when" for k in value.keys)  # LangChain asks only when this says so
+                    tool.routes[-1]["checks"].append(Check("framework", "approval", label, f"{home.path}:{line}",
+                                                           note="A person approves when your rule asks for it" if rule else "A person approves each one"))
+
+    def _deep_agent(self, module: Module, call: ast.Call, tools: list[Action]) -> None:
+        """`create_deep_agent(tools=..., interrupt_on={...}, subagents=[...])`. A helper agent has its own tools, and the same approvals unless it sets others."""
+        asks = keyword(call, "interrupt_on")
+        if asks is not None and self._given(module, asks):
+            self._asked_for(module, asks, call.lineno, tools, "interrupt_on", frozenset(DEEP_TOOLS))
+        for item, home in self.repo.items(module, keyword(call, "subagents")):
+            item, home = self.repo.value(home, item)
+            parts = {text_of(k): v for k, v in zip(item.keys, item.values)} if isinstance(item, ast.Dict) else {}
+            theirs = self._listed(home, parts.get("tools"), LANGCHAIN, True) if "tools" in parts else []
+            self._route(theirs, home, item)
+            own = parts.get("interrupt_on") or parts.get("interruptOn")
+            if theirs and (own is not None or asks is not None) and self._given(home if own is not None else module, own or asks):
+                self._asked_for(home if own is not None else module, own or asks, item.lineno if own is not None else call.lineno, theirs, "interrupt_on",
+                                frozenset(DEEP_TOOLS | ({t.name for t in tools} if own is None else set())))
 
     def _pauses(self, function: Optional[Function]) -> Optional[int]:
         if function is None:
@@ -1732,11 +1996,80 @@ class DecisionScan:
         return next((n.lineno for n in own_nodes(function.node) if isinstance(n, ast.Call)
                      and self.repo.origin(function.module, n.func) in PAUSES), None)
 
+    def _listens(self, function: Function, pause: int) -> bool:
+        """`if not approved: return` after the pause. The person said yes or no, and the code acts on it. Asking for a city doesn't count."""
+        answers: set[str] = set()
+        named = lambda part: {n.id for n in ast.walk(part) if isinstance(n, ast.Name)}
+        paused = lambda part: any(isinstance(n, ast.Call) and n.lineno == pause and self.repo.origin(function.module, n.func) in PAUSES for n in ast.walk(part))
+        nodes = sorted((n for n in own_nodes(function.node) if isinstance(n, (ast.Assign, ast.If, ast.IfExp))), key=lambda n: n.lineno)
+        for node in nodes:
+            if isinstance(node, ast.Assign):
+                if paused(node.value) or named(node.value) & answers:
+                    answers |= {name for target in node.targets for name in named(target)}
+            elif (named(node.test) & answers or paused(node.test)) and ANSWERS.search(written(node.test)):
+                return True
+        return False
+
     def _pause_check(self, function: Optional[Function], pause: Optional[int], module: Module, line: int) -> Check:
         where = f"{module.path}:{pause or line}"
         if pause and function is not None and self._sometimes(function, pause):
             return Check("framework", "approval", "interrupt", where, complete=False, note="The run pauses for a person only in some cases")
         return Check("framework", "approval", "interrupt", where, note="The run pauses for a person first")
+
+    def _pause_for(self, function: Function, pause: int, tool: Action) -> list[Check]:
+        """`if name in RISKY: interrupt(...)`, and then the step runs the tool: only a check for the tools that `if` lets through."""
+        check = self._pause_check(function, pause, function.module, pause)
+        tests = [n.test for n in own_nodes(function.node) if isinstance(n, ast.If) and any(getattr(x, "lineno", 0) == pause for part in n.body for x in ast.walk(part))]
+        picked = [t for t in tests if not self._just_there(function, t) and self._about_the_tool(function, t)]
+        if not picked:
+            return [check]
+        named: set[str] = set()
+        for test in picked:
+            for node in ast.walk(test):
+                value, home = self.repo.value(function.module, node) if isinstance(node, (ast.Name, ast.Attribute, ast.Constant)) else (None, function.module)
+                if isinstance(value, ast.Call) and value.args:  # new Set([...]), frozenset({...})
+                    value, home = self.repo.value(home, value.args[0])
+                parts = value.keys if isinstance(value, ast.Dict) else value.elts if isinstance(value, (ast.List, ast.Tuple, ast.Set)) else [value]
+                named |= {text for p in parts if p is not None and (text := self.repo.string(home, p))}
+        turned = any(isinstance(n, (ast.Not, ast.NotEq, ast.NotIn)) for t in picked for n in ast.walk(t))
+        if tool.name in named and not turned:
+            return [check]
+        if named and not turned and any(a.type == "tool_call" and a.name in named for a in self.actions):
+            return []
+        return [Check("framework", "loose", "interrupt", check.where, complete=False,
+                      note="Its step pauses for a person only in some cases. We can't tell if this is one of them")]
+
+    def _about_the_tool(self, function: Function, test: ast.AST) -> bool:
+        """Whether the `if` looks at which tool it is. `if not state["approved"]` doesn't: that holds for every tool the step runs."""
+        values = [self.repo.value(function.module, n)[0] for n in ast.walk(test) if isinstance(n, ast.Name)]
+        return any(re.search(r"\bname\b|_name\b|Name\b|tool|call", written(part), re.I) for part in [test, *values] if part is not None)
+
+    def _handed(self, function: Function) -> str:
+        """A function the step's maker was given: `save(row)` inside `make_step(save)`. We can't see what it does."""
+        outer: set[str] = set()
+        around = self.repo.scope(function.module, function.node)
+        while around is not None:
+            outer |= {a.arg for a in [*around.args.posonlyargs, *around.args.args, *around.args.kwonlyargs]}
+            around = self.repo.scope(function.module, around)
+        outer -= {a.arg for a in function.node.args.args} | set(function.module.assigns.get(function.node, {}))
+        for node in own_nodes(function.node) if outer else []:
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in outer:
+                if verb_effect(node.func.id) != "reads" and not re.search(r"llm|model|log|emit|print|format|parse", node.func.id, re.I):
+                    return node.func.id
+        return ""
+
+    def _just_there(self, function: Function, test: ast.AST) -> bool:
+        """`if last.tool_calls:` only asks whether the AI wants to use a tool at all."""
+        if any(isinstance(n, ast.Compare) and not self._only_presence(n) for n in ast.walk(test)):
+            return False
+        for node in ast.walk(test):
+            if isinstance(node, ast.Name) and node.id not in {"isinstance", "len", "hasattr", "getattr", "AIMessage", "Array", "state"}:
+                value = self.repo.value(function.module, node)[0]
+                if isinstance(value, (ast.ListComp, ast.GeneratorExp)) or (isinstance(value, ast.Call) and getattr(value.func, "attr", "") in {"filter", "find", "some"}):
+                    return False
+                if not re.search(r"message|msg|tool_?calls?$|response|result|last|output", node.id, re.I):
+                    return False
+        return True
 
     def _sometimes(self, function: Function, line: int) -> bool:
         """Whether the pause sits behind an `if`, or after an early way out that depends on a value."""
@@ -1790,7 +2123,7 @@ class DecisionScan:
                 tool = None
                 if function is None and isinstance(body, ast.Call) and self.repo.function(where, body.func, call):
                     tool = self.repo.from_table(name)
-                    function = tool or self.repo.function(where, body.func, call)  # a helper makes the step
+                    function = tool or self._made_by(self.repo.function(where, body.func, call))
                 step = {"line": call.lineno, "fn": function, "gates": gates, "body": body, "varies": False, "tool": tool is not None}
                 if name in nodes and bool(nodes[name]["gates"]) != bool(gates):
                     step.update(gates=[], varies=True)
@@ -1822,9 +2155,7 @@ class DecisionScan:
                 continue
             for call in own_nodes(node["fn"].node):
                 if isinstance(call, ast.Call) and dotted_name(call.func).split(".")[-1] == "Command":
-                    goto = text_of(keyword(call, "goto"))
-                    if goto:
-                        edges.append((name, goto, False))
+                    edges += [(name, target, False) for target in self._goes_to(node["fn"], keyword(call, "goto"))]
 
         stops = [{self.repo.string(h, i) for i, h in self.repo.items(module, keyword(c, "interrupt_before"))} for c in graph["compile"]]
         paused = set.intersection(*stops) if stops else set()
@@ -1850,13 +2181,15 @@ class DecisionScan:
                             carried.update({f"{c.construct}:{c.name}": c for c in nodes[source]["gates"]})
                         pause = self._pauses(nodes[source]["fn"])
                         if pause or source in paused:
-                            carried["pause"] = self._pause_check(nodes[source]["fn"], pause if source not in paused else None, module, nodes[source]["line"])
+                            check = self._pause_check(nodes[source]["fn"], pause if source not in paused else None, module, nodes[source]["line"])
+                            carried["pause"] = check if check.complete else replace(
+                                check, construct="partial", note="The run pauses for a person only in some cases, so it may get here without one")
                         if GUARD_WORDS & set(words(source)) and not nodes[source]["gates"] and len({t for s, t, _ in edges if s == source}) > 1:
                             carried["guard:" + source] = Check("own", "helper", "", f"{module.path}:{nodes[source]['line']}", complete=False,
                                                                note=f"Your graph runs `{source}` first. We couldn't read its rules")
                         ways.append(carried)
                 if ways:
-                    incoming[name] = {k: v for k, v in ways[0].items() if all(k in w for w in ways)}
+                    incoming[name] = {k: min((w[k] for w in ways), key=lambda c: c.complete) for k in ways[0] if all(k in w for w in ways)}
                 elif not any(t == name for _, t, _ in edges):
                     incoming[name] = {}
 
@@ -1879,16 +2212,47 @@ class DecisionScan:
                     self._quiet_step(name, node, module, before, "runs tools we couldn't list")
                 continue
             if function is None:
-                self._quiet_step(name, node, module, before, "its name suggests it changes something, but we couldn't read its code"
-                                 if verb_effect(name) == "changes" else "we couldn't read its code")
+                made = self.repo.value(module, node["body"])[0] if module.language != "Python" else None
+                runs = made.func.attr if isinstance(made, ast.Call) and isinstance(made.func, ast.Attribute) else getattr(getattr(made, "func", None), "id", "")
+                self._quiet_step(name, node, module, before, "runs another agent. The tools we found for it are listed by themselves" if runs in AGENT_BUILDERS
+                                 else "runs another graph. The steps we found in it are listed by themselves" if runs == "compile"
+                                 else "its name suggests it changes something, but we couldn't read its code" if verb_effect(name) == "changes" else "we couldn't read its code")
                 continue
             inner = [t for t in self._calls_tools(function)]
             if inner:
-                self._route(inner, module, function.node, before)
+                pause = self._pauses(function)  # it asks a person, and then runs the tool itself
+                for tool in inner:
+                    self._route([tool], module, function.node, [*before, *self._pause_for(function, pause, tool)] if pause else before)
                 continue
             if node["gates"] and not self.effects.of(function) and verb_effect(function.name) == "unsure":
                 continue  # the VSL gate itself, listed with the VSL constructs
             self._step(name, node, module, before)
+
+    def _goes_to(self, function: Function, target: Optional[ast.AST], hops: int = 4) -> list[str]:
+        """The steps in `Command(goto=...)`: a name, a constant, both sides of a choice, or a variable that was given one of those."""
+        if target is None or not hops:
+            return []
+        if isinstance(target, ast.IfExp):
+            return self._goes_to(function, target.body, hops - 1) + self._goes_to(function, target.orelse, hops - 1)
+        if isinstance(target, (ast.List, ast.Tuple)):
+            return [name for part in target.elts for name in self._goes_to(function, part, hops - 1)]
+        if isinstance(target, ast.Call) and dotted_name(target.func).split(".")[-1] == "Send" and target.args:
+            return self._goes_to(function, target.args[0], hops - 1)
+        if isinstance(target, ast.Name):
+            given = [n.value for n in own_nodes(function.node) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == target.id for t in n.targets)]
+            if given:
+                return [name for value in given for name in self._goes_to(function, value, hops - 1)]
+        name = self.repo.string(function.module, target)
+        return [name] if name else []
+
+    def _made_by(self, maker: Function) -> Function:
+        """The step inside the helper that makes it: `def make_refund(db): async def refund(state): ...; return refund`."""
+        for node in own_nodes(maker.node):
+            if isinstance(node, ast.Return) and isinstance(node.value, (ast.Name, ast.Attribute)):
+                inner = self.repo.function(maker.module, node.value, node)
+                if inner is not None and inner.node is not maker.node and inner.module is maker.module:
+                    return inner
+        return maker
 
     def _step(self, name: str, node: dict[str, Any], module: Module, before: list[Check], framework: str = LANGGRAPH) -> Action:
         """One step of a graph that the project's own code carries out."""
@@ -1897,6 +2261,8 @@ class DecisionScan:
                         function.node.lineno <= a.line <= (function.node.end_lineno or 0) for a in self.actions)
         shown = any(e.strong or e.kind == "http" for e in self.effects.of(function))
         acts = next((c for c in own_nodes(function.node) if isinstance(c, ast.Call) and self._acts(function.module, c)), None)
+        if function.module.language != "Python" and not shown:
+            has_model, acts = self._through(function, has_model)
         if not shown and (self._does_nothing(function) or has_model or self._pauses(function) or (acts is None and not node["tool"])):
             self._quiet_step(name, node, module, before, "", has_model, acts)
             self.actions[-1].framework = framework
@@ -1905,8 +2271,25 @@ class DecisionScan:
         action.params = function.params if node["tool"] else self._node_params(function)
         action.checks += before
         self._classify(action)
+        if acts is not None and action.why == "the code and the name don't say":
+            action.why = f"calls `{self._last(acts)}`"
         self.actions.append(action)
         return action
+
+    def _through(self, function: Function, has_model: bool, depth: int = 3) -> tuple[bool, Optional[ast.Call]]:
+        """TypeScript projects often keep a step in one file and its work in another: look for the AI call and the action there too."""
+        acts = None
+        for call in own_nodes(function.node):
+            if not isinstance(call, ast.Call):
+                continue
+            inner = self.repo.function(function.module, call.func, call)
+            if inner is not None and depth and inner.node is not function.node:
+                calls_model = any(a.type == "ai_call" and a.module is inner.module and inner.node.lineno <= a.line <= (inner.node.end_lineno or 0) for a in self.actions)
+                found, deeper = self._through(inner, calls_model, depth - 1)
+                has_model, acts = has_model or found, acts or deeper
+            elif inner is None and self._acts(function.module, call):
+                acts = acts or call
+        return has_model, acts
 
     def _quiet_step(self, name: str, node: dict[str, Any], module: Module, before: list[Check], why: str, has_model: bool = False, acts: Optional[ast.Call] = None) -> None:
         """A step whose code shows nothing that changes. It is listed all the same: leaving it out would look like there is nothing there."""
@@ -1922,10 +2305,14 @@ class DecisionScan:
                 action.why = f"calls `{self._last(acts)}`"
             elif outside := self.effects.acts_outside(function):
                 action.why = f"calls `{outside}`"
+            elif handed := self._handed(function):
+                action.why = f"calls `{handed}`, and we couldn't see what that does"
             elif has_model:
                 action.effect, action.why = "ai", "calls the AI and passes the answer on"
             elif self._does_nothing(function):
                 action.effect, action.why = "reads", "only passes the data on"
+            elif function.module.language != "Python" and set(words(name)) <= {"call", "execute", "run", "use", "invoke", "tools", "tool", "node", "action"} and set(words(name)) & {"tools", "tool"}:
+                action.why = "runs tools that are chosen while the program runs"
             elif verb_effect(name) == "changes":
                 action.why = "its name suggests it changes something, but its own code doesn't show it"
             elif self._only_calculates(function):
@@ -1940,6 +2327,8 @@ class DecisionScan:
         """A call to something whose name says it changes things: `crm.update_customer(...)`."""
         last = dotted_name(call.func).split(".")[-1] or getattr(call.func, "attr", "")
         if self.repo.origin(module, call.func).startswith(("langchain", "langgraph")) or not last or last[:1].isupper():
+            return False
+        if typescript.everyday(self.repo, module, call) or last in BUILDS_THE_GRAPH:
             return False
         if last == "execute" and set(words(dotted_name(call.func).rpartition(".")[0])) & {"runner", "executor"}:
             return True
@@ -1980,12 +2369,19 @@ class DecisionScan:
 
     def _calls_tools(self, function: Function) -> list[Action]:
         found = []
+        runs_what_was_asked = function.module.language != "Python" and any(
+            re.fullmatch(r"tool_?calls?", n.attr if isinstance(n, ast.Attribute) else getattr(n, "id", ""), re.I) for n in own_nodes(function.node))
         for node in own_nodes(function.node):
             if isinstance(node, ast.Call):
                 target = node.func.value if isinstance(node.func, ast.Attribute) and node.func.attr in {"invoke", "ainvoke"} else node.func
                 inner = self.repo.function(function.module, target, node)
                 if inner is not None and id(inner.node) in self.tools:
                     found.append(self.tools[id(inner.node)])
+                elif inner is None and runs_what_was_asked and isinstance(node.func, ast.Attribute) and node.func.attr in {"invoke", "call"}:
+                    picks = isinstance(target, (ast.Name, ast.Subscript, ast.Call, ast.Attribute)) and not self._is_model(function.module, target, node)
+                    for tool, home in typescript.chosen_from(self.repo, function.module, node.func.value) if picks else []:
+                        if self.repo.function(home, tool) is not None or id(self.repo.value(home, tool)[0]) in self.tools:
+                            found += self._listed(home, ast.List([tool], ast.Load()), LANGGRAPH, False)
         return found
 
     def _node_params(self, function: Function) -> list[str]:
@@ -1995,14 +2391,16 @@ class DecisionScan:
                 inner = self.repo.function(function.module, node.func, node)
                 if inner is not None and inner.params and verb_effect(inner.name) == "changes":
                     return inner.params
-        keys = []
+        keys = [k for k in getattr(function.node, "fields", None) or [] if k not in {"messages", "vslDenial"}]
         for node in own_nodes(function.node):
             key = None
+            if function.module.language != "Python" and isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "state":
+                key = node.attr
             if isinstance(node, ast.Subscript) and root_name(node) == "state" and isinstance(node.ctx, ast.Load):
                 key = text_of(node.slice)
             elif isinstance(node, ast.Call) and dotted_name(node.func) == "state.get" and node.args:
                 key = text_of(node.args[0])
-            if key and key not in keys and key not in {"messages", "decision_id", "vsl_denial"}:
+            if key and key not in keys and key not in {"messages", "decision_id", "vsl_denial", "vslDenial"}:
                 keys.append(key)
         return keys
 
@@ -2056,7 +2454,7 @@ class DecisionScan:
             return [c for item in node.elts for c in self._gate(module, item, at)]
         where = f"{module.path}:{getattr(node, 'lineno', 0)}"
         if isinstance(node, ast.Call):
-            last = dotted_name(node.func).split(".")[-1]
+            last = dotted_name(node.func).split(".")[-1] or getattr(node.func, "attr", "")
             if last in GATE_COMPILERS and node.args:
                 made, home = self.repo.held(module, node.args[0])
                 name, terminal = "", None
@@ -2179,9 +2577,14 @@ class DecisionScan:
             if action.framework == CREWAI and not any(c.source == "vsl" for c in action.checks):
                 action.checks.append(check)
         function = action.function
-        if function is None or action.effect != "changes":
+        if function is None:
             return
         module = function.module
+        if action.effect != "changes":  # a pretend refund that waits for a yes still waits for a yes
+            pause = self._pauses(function)
+            if pause and action.effect != "asks" and (not action.node_fn or action.why.startswith("calls ")) and self._listens(function, pause):
+                action.checks.append(self._pause_check(function, pause, module, pause))
+            return
         effects = [e for e in self.effects.of(function) if e.direct]
         call = self._acting_call(action)
         refusals = [(n.body[0].lineno, n.body[-1].end_lineno or 0) for n in own_nodes(function.node)
@@ -2191,7 +2594,14 @@ class DecisionScan:
         pause = self._pauses(function)
         if pause and pause <= first:
             action.checks.append(self._pause_check(function, pause, module, pause))
-        rules = self._look(function, set(action.params), first)
+        gates = set()
+        for node in own_nodes(function.node):  # `await gate(input)` in the tool's own code, before it acts
+            if isinstance(node, ast.Call) and node.lineno <= first and isinstance(node.func, (ast.Name, ast.Attribute)):
+                made, _ = self.repo.value(module, node.func)
+                if isinstance(made, ast.Call) and (dotted_name(made.func).split(".")[-1] or getattr(made.func, "attr", "")) in GATE_COMPILERS:
+                    action.checks += self._gate(module, node.func, node)
+                    gates.add(node.lineno)
+        rules = [line for line in self._look(function, set(action.params), first) if line not in gates]
         if rules:
             action.checks.append(Check("own", "rule", "", f"{module.path}:{rules[0]}", note=f"Its own code checks something first (line {', '.join(map(str, rules))})"))
 
@@ -2248,11 +2658,11 @@ class DecisionScan:
 
     @staticmethod
     def _picks(test: ast.AST) -> str:
-        if isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) and isinstance(test.ops[0], (ast.Eq, ast.In)):
+        if isinstance(test, ast.Compare) and isinstance(test.left, (ast.Name, ast.Attribute)) and isinstance(test.ops[0], (ast.Eq, ast.In)):
             against = test.comparators[0]
             options = against.elts if isinstance(against, (ast.Tuple, ast.List, ast.Set)) else [against]
             if options and all(text_of(o) for o in options):
-                return test.left.id
+                return dotted_name(test.left)
         return ""
 
     @staticmethod
@@ -2264,4 +2674,4 @@ class DecisionScan:
     @staticmethod
     def _permission(call: ast.Call) -> bool:
         return bool(re.match(r"(authori[sz]e|require|ensure|enforce|assert|is_allowed|is_authori[sz]ed|can|has_permission|check|validate|verify|approve|within)(_|$)",
-                             dotted_name(call.func).split(".")[-1].lstrip("_")))
+                             typescript.snake(dotted_name(call.func).split(".")[-1].lstrip("_"))))

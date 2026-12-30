@@ -31,6 +31,7 @@ ADAPTER_REPOS = {
     "Microsoft Agent Framework": "VSL-Microsoft-agent-framework", "AWS Strands": "vsl-strands", "AWS Bedrock AgentCore": "vsl-agentcore",
     "Microsoft Agent Governance Toolkit": "VSL-agent-governance-toolkit", ADK: "vsl-google-adk", "ROS 2": "VSL-ROS2",
 }
+TYPESCRIPT_REPOS = {LANGGRAPH: "VSL-Langgraphjs", "AWS Strands (TypeScript)": "vsl-strandsjs", "AWS Bedrock AgentCore (TypeScript)": "vsl-agentcorejs"}
 GROUPS = {  # group -> (one, many, title)
     "changes_something": ("looks like it changes something", "look like they change something", "Looks like it changes something"),
     "runs_code": ("runs code or commands", "run code or commands", "Runs code or commands"),
@@ -90,13 +91,14 @@ def check_seen(action: "Action") -> dict[str, str]:
             return "vsl_gate" if check.complete or check.varies else ""
         if check.construct == "approval":
             return "person_approves"
-        if check.construct in {"review", "loose"}:
-            return ""  # too late, or not tied to this action
+        if check.construct in {"review", "loose", "partial"}:
+            return ""  # too late, not tied to this action, or skipped on some ways in
         return "own_rule" if check.source == "own" and check.construct != "hook" else "framework_guardrail"
 
     order = ["person_approves", "vsl_gate", "framework_guardrail", "own_rule"]
     seen = sorted(((k, c) for c in action.checks if (k := kind(c))), key=lambda pair: (order.index(pair[0]), not pair[1].complete))
-    if not seen and (loose := next((c for c in action.checks if c.construct == "loose"), None)):
+    partial = next((c for c in action.checks if c.construct == "partial"), None)
+    if not seen and (loose := partial or next((c for c in action.checks if c.construct == "loose"), None)):
         return {"kind": "cannot_match", "note": loose.note}
     if not seen:
         return {"kind": "not_recognised", "note": action.checks[0].note if action.checks else ""}
@@ -108,6 +110,8 @@ def check_seen(action: "Action") -> dict[str, str]:
     others = list(dict.fromkeys(CHECKS[k] for k, _ in seen if k != found))
     if others:
         note += ("; also: " if note else "Also: ") + ", ".join(o[0].lower() + o[1:] if not o.startswith("VSL") else o for o in others)
+    if partial and found != "person_approves":
+        note += ("; also: " if note else "Also: ") + partial.note[0].lower() + partial.note[1:]
     return {"kind": found, "note": note}
 
 
@@ -182,6 +186,8 @@ def _first_check(matter: list["Action"]) -> Optional[dict[str, str]]:
     if not ready:
         return None
     action = sorted(ready, key=lambda a: order.get(a.kind, 3))[0]
+    if action.module.language != "Python":
+        return _first_check_in_typescript(action)
     framework = action.framework
     on_graph = framework == LANGGRAPH and bool(action.node_fn)
     if framework == LANGGRAPH and not on_graph:
@@ -236,7 +242,34 @@ check = {adapter}({identity}).compile_invariant(Invariant(
                  "tool_node = ToolNode(tools, wrap_tool_call=gate.wrap_tool_call, awrap_tool_call=gate.awrap_tool_call)\n"
                  "# then use tool_node where your agent or graph takes its tools")
         where = "Paste it above your agent"
-    return {"action": action.name, "construct": "Invariant", "where": where, "install": install, "example": code}
+    return {"action": action.name, "construct": "Invariant", "where": where, "language": "python", "install": install, "example": code}
+
+
+def _first_check_in_typescript(action: "Action") -> dict[str, str]:
+    on_graph = bool(action.node_fn)
+    slug = re.sub(r"[^a-z0-9]+", "-", action.name.lower()).strip("-") or "action"
+    given = "state" if on_graph else "input"
+    code = f"""import {{ Invariant }} from "@supersemantics/vsl-core";
+import {{ LangGraphAdapter{', gatedNode' if on_graph else ''} }} from "@supersemantics/vsl-langgraph";
+
+const check = new LangGraphAdapter().compileInvariant(new Invariant({{
+  name: "{slug}-allowed",
+  description: {_quoted(plain_name(action) + ": only when the rule allows it.")},
+  rule: async ({given}) => {{
+    // Your rule goes here. {given} has: {", ".join(action.params) or "what the model asked for"}
+    return false; // stops every call until you write the rule
+  }},
+}}));
+"""
+    if on_graph:
+        step = action.node_fn if re.fullmatch(r"[A-Za-z_$][\w$]*", action.node_fn) and not re.fullmatch(r"fn\d+_\d+", action.node_fn) else "yourStep"
+        code += f"// in place of the line that adds this step now:\n.addNode({_quoted(action.name)}, gatedNode(check, {step}))"
+        where = "Paste it above your graph"
+    else:
+        code += "// then make this the first line of the tool's own function:\nawait check(input);"
+        where = "Paste it above the tool"
+    return {"action": action.name, "construct": "Invariant", "where": where, "language": "typescript",
+            "install": "npm install @supersemantics/vsl-core @supersemantics/vsl-langgraph", "example": code}
 
 
 def _and(names: list[str]) -> str:
@@ -280,7 +313,23 @@ def _ask(matter: int, recognised: int, unmatched: int, unread: int, you_decide: 
     return ""
 
 
-NO_PYTHON = "We found no Python files here, and Python is all we can read for now."
+NOTHING_TO_READ = "We found no code here that we can read. We read Python files, and TypeScript or JavaScript that uses LangGraph or LangChain."
+
+
+def _links(scan: "DecisionScan") -> list[dict[str, str]]:
+    """VSL-Core and the setup guide for each framework, in the languages this project is written in."""
+    python, script = "Python" in scan.languages or not scan.languages, any(name != "Python" for name in scan.languages)
+    links = [{"name": "VSL-Core", "url": CORE, "what": "The rules, gates and records. Free and open source."}]
+    if script:
+        links.append({"name": "VSL-Core for TypeScript", "url": GITHUB + "VSL-Corejs", "what": "The same rules, gates and records, from npm."})
+    for framework in [*scan.frameworks, *scan.not_yet]:
+        what = "The setup guide for checking an action before your agent takes it."
+        shown = framework.removesuffix(" (TypeScript)")
+        if python and framework in ADAPTER_REPOS:
+            links.append({"name": f"Add checks to {shown}", "url": GITHUB + ADAPTER_REPOS[framework], "what": what})
+        if (script or framework != shown) and framework in TYPESCRIPT_REPOS:
+            links.append({"name": f"Add checks to {shown} in TypeScript", "url": GITHUB + TYPESCRIPT_REPOS[framework], "what": what})
+    return links
 
 
 def _vsl_demo() -> dict[str, Any]:
@@ -308,7 +357,7 @@ def build_report(scan: "DecisionScan") -> dict[str, Any]:
                      .replace(" an CrewAI", " a CrewAI"))
     others = [_many(count, name if "notebook" in name else f"{name} file") for name, count in sorted(scan.repo.other_languages.items())]
     if others:
-        notes.append(f"Only Python files were read. Not read: {', '.join(others)}.")
+        notes.append(f"Only {_and(scan.languages) or 'Python'} files were read. Not read: {', '.join(others)}.")
     if scan.repo.yaml_agents and ADK in scan.frameworks:
         count = len(scan.repo.yaml_agents)
         notes.append(f"{_many(count, 'agent is', 'agents are')} written in YAML (`{scan.repo.yaml_agents[0]}`{f' and {count - 1} more' if count > 1 else ''}). We read Python only, so {'its' if count == 1 else 'their'} tools are not in this report.")
@@ -320,20 +369,17 @@ def build_report(scan: "DecisionScan") -> dict[str, Any]:
     if scan.repo.unreadable:
         notes.append(f"{_many(len(scan.repo.unreadable), 'file')} couldn't be read, so a tool there would be missed: "
                      f"{', '.join(f'`{p}` ({why})' for p, why in list(scan.repo.unreadable.items())[:3])}.")
-    links = [{"name": "VSL-Core", "url": CORE, "what": "The rules, gates and records. Free and open source."}]
-    links += [{"name": f"Add checks to {f}", "url": GITHUB + ADAPTER_REPOS[f], "what": "The setup guide for checking an action before your agent takes it."}
-              for f in [*scan.frameworks, *scan.not_yet] if f in ADAPTER_REPOS]
-    fix: dict[str, Any] = {"decide_first": _questions(actions, scan), "links": links, "contact": CONTACT}
+    fix: dict[str, Any] = {"decide_first": _questions(actions, scan), "links": _links(scan), "contact": CONTACT}
     likely = [a for a in actions if a.group == "you_decide" and a.why.startswith("its name suggests")]
     first = _first_check(matter) or _first_check([a for a in likely if a.type == "tool_call"])
     if first:
         fix["first_check"] = first
     report = {
         "report_version": REPORT_VERSION,
-        "project": {"name": scan.root.stem if scan.root.is_file() else scan.root.name, "frameworks": scan.frameworks, "language": "Python", "files_read": len(scan.repo.modules)},
+        "project": {"name": scan.root.stem if scan.root.is_file() else scan.root.name, "frameworks": scan.frameworks, "language": _and(scan.languages) or "Python", "files_read": len(scan.repo.modules)},
         "overview": {
             "found": _found(len(actions), any(a.node_fn for a in actions)),
-            "headline": NO_PYTHON if not scan.repo.modules else _headline(scan.frameworks, counts, any(a.node_fn for a in actions), len(matter), recognised, unmatched, unread, scan.not_yet),
+            "headline": NOTHING_TO_READ if not scan.repo.modules and not scan.not_yet else _headline(scan.frameworks, counts, any(a.node_fn for a in actions), len(matter), recognised, unmatched, unread, scan.not_yet),
             "question": _ask(len(matter), recognised, unmatched, unread, counts["you_decide"]),
             "ai_models": find_models(scan),
             "actions": len(actions), **counts, "that_matter": len(matter), "that_matter_with_a_check_we_recognised": recognised, "pauses_we_could_not_match": unmatched > 0,
@@ -452,7 +498,7 @@ def to_markdown(report: dict[str, Any]) -> str:
     if first:
         out += ["### Then add your first check", "",
                 f"This puts an **Invariant**, a rule that must hold every time, in front of {_tick(first['action'])}, if nothing checks it yet. {first['where']}, then write your rule.", "",
-                "```bash", first["install"], "```", "", "```python", first["example"], "```", ""]
+                "```bash", first["install"], "```", "", f"```{first.get('language', 'python')}", first["example"], "```", ""]
     out += ["### Where to get it", ""] + [f"- [{link['name']}]({link['url']}): {link['what']}" for link in fix["links"]]
     out += ["", "## 4. See VSL work", "",
             f"One refund agent, with and without VSL. The rule: **{demo['rule']}**", "",

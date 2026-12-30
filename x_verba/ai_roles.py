@@ -93,8 +93,16 @@ def _tests(function: ast.AST) -> Iterator[ast.AST]:
 
 
 def _saved_and_tested(scan: "DecisionScan", key: str) -> bool:
-    """Whether any step chooses its way by `state[key]`."""
+    """Whether any step, or the route after it, chooses its way by `state[key]`."""
     for module in scan.repo.modules:
+        for call in module.nodes:  # add_conditional_edges("supervisor", lambda state: state["next"])
+            if isinstance(call, ast.Call) and _last(call.func) == "add_conditional_edges" and len(call.args) > 1:
+                route = call.args[1] if isinstance(call.args[1], ast.Lambda) else getattr(scan.repo.function(module, call.args[1], call), "node", None)
+                given = route.args.args[0].arg if route is not None and route.args.args else ""
+                for returned in [route.body] if isinstance(route, ast.Lambda) else [n.value for n in ast.walk(route) if isinstance(n, ast.Return)] if route is not None else []:
+                    if (isinstance(returned, ast.Subscript) and _last(returned.value) == given and getattr(returned.slice, "value", None) == key) or (
+                            isinstance(returned, ast.Attribute) and returned.attr == key and _last(returned.value) == given):
+                        return True
         for function in module.defs:
             for test in _tests(function.node):
                 for node in ast.walk(test):

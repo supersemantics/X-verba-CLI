@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.11.0: reads TypeScript
+
+**Before:** for an agent written in TypeScript or JavaScript, the report could only count the files.
+
+**After:** it reads LangGraph and LangChain agents written in TypeScript or JavaScript, with the same rules and the same report as for Python:
+
+- **What the AI can use:** tools made with `tool()`, `DynamicStructuredTool` or as a class, ready-made tools, tools from an outside (MCP) server, and the steps of a `StateGraph`.
+- **What's in front:** `interrupt()`, `interruptBefore`, `humanInTheLoopMiddleware`, the action's own code, and VSL gates.
+- **A first check to copy** in TypeScript for LangGraph. For a LangChain tool, the check goes in the tool's own function, because VSL has no LangChain adapter for TypeScript yet.
+- A project with both Python and TypeScript gets one report. A website next to a Python agent is only counted.
+- Other TypeScript frameworks, such as the OpenAI Agents SDK, Mastra and the Vercel AI SDK, are named in the report, not read.
+
+For Python too:
+
+- **A pause that only happens in some cases is no longer shown as "A person approves".** It is now "Can't tell", with the reason. The action could get there without anyone saying yes.
+- **A tool that waits for a yes is recognised** even when we can't tell what it does afterwards.
+- **Deep agents are read** (`create_deep_agent`), with their `interrupt_on` setting and their helper agents.
+- **Agents and steps built by your own helper are followed,** such as `make_agent(tools=[...])`. Before, the report could describe the helper instead of the step it makes.
+- **The next step is found** when `Command(goto=...)` names it through a variable or a choice.
+- Document search tools made with `create_retriever_tool` are listed by their name.
+
+This version installs two more packages, `tree-sitter` and `tree-sitter-typescript`, to read TypeScript.
+
+The report format is unchanged, apart from one added field in the JSON: `first_check` now says which `language` it is written in.
+
 ## 0.10.0: reads Google ADK
 
 **Before:** for an agent built with Google ADK, the report could only say that it can't read it yet.

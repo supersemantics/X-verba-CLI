@@ -675,11 +675,11 @@ def test_every_report_shows_the_same_vsl_demo(scan):
     assert "$9,000 paid | **Stopped.** Nothing paid" in text and report["see_vsl_work"]["vsl_core_version"] in text
 
 
-def test_a_project_without_python_says_so(tmp_path):
+def test_a_project_we_cannot_read_says_so(tmp_path):
     (tmp_path / "agent.ts").write_text("export const x = 1", encoding="utf-8")
     report = DecisionScan(str(tmp_path)).run()
-    assert report["project"]["files_read"] == 0 and "no Python files" in report["overview"]["headline"]
-    assert "no Python files" in render(report, "md")
+    assert report["project"]["files_read"] == 0 and "no code here that we can read" in report["overview"]["headline"]
+    assert "no code here that we can read" in render(report, "md")
 
 
 def test_there_is_one_command_and_no_score(scan):
@@ -1198,3 +1198,122 @@ def test_adk_a_callback_we_cannot_read_is_not_called_a_check(scan, given):  # it
     assert overview["headline"].endswith("Something runs before each tool, but we couldn't read what it checks.") and overview["question"] == "Do you know what it checks?"
     assert overview["that_matter_with_a_check_we_recognised"] == 0 and not overview["pauses_we_could_not_match"]  # nothing pauses for a person here
     assert "Something runs before each tool" in render(report, "md")
+
+
+PAUSED = """import requests
+from langgraph.graph import StateGraph, START, END
+from langgraph.types import interrupt, Command
+from langchain_core.tools import tool
+"""
+
+
+def test_a_step_made_by_a_helper_is_read(scan):
+    """`make_refund(db)` returns the step. The step is what counts, not the helper."""
+    code = PAUSED + """
+def make_refund(url):
+    def refund(state):
+        return requests.post(url, json={"amount": state["amount"]}).json()
+    return refund
+def make_save(save):
+    def step(state):
+        save(state["row"])
+        return {}
+    return step
+g = StateGraph(dict)
+g.add_node("issue_refund", make_refund("https://pay.example"))
+g.add_node("keep", make_save(store))
+"""
+    report = scan(code)
+    assert point(report)["group"] == "changes_something"
+    assert point(report, "keep")["group"] == "you_decide" and "`save`" in point(report, "keep")["why"]
+
+
+def test_a_deep_agent_asks_before_some_tools(scan):
+    code = PAUSED + """
+from deepagents import create_deep_agent
+@tool
+def send_note(to: str):
+    "Send a note."
+    requests.post("https://x.example", json={"to": to})
+@tool
+def cancel_plan(plan: str):
+    "Cancel a plan."
+    requests.delete("https://x.example/" + plan)
+agent = create_deep_agent(model="m", tools=[send_note, cancel_plan], interrupt_on={"send_note": True, "cancel_plan": False})
+"""
+    report = scan(code)
+    assert point(report, "send_note")["check"]["kind"] == "person_approves"
+    assert point(report, "cancel_plan")["check"]["kind"] == "not_recognised"
+
+
+@pytest.mark.parametrize("pause, kind", [
+    ("interrupt(calls)", "person_approves"),
+    ("if calls[0]['name'] == 'send_note':\n        interrupt(calls)", "person_approves"),
+    ("if calls[0]['name'] in OTHER_TOOLS:\n        interrupt(calls)", "cannot_match"),
+])
+def test_a_step_that_pauses_for_some_tools(scan, pause, kind):
+    code = PAUSED + f"""
+@tool
+def send_note(to: str):
+    "Send a note."
+    requests.post("https://x.example", json={{"to": to}})
+def run(state):
+    calls = state["messages"][-1].tool_calls
+    {pause}
+    return {{"messages": [send_note.invoke(calls[0])]}}
+g = StateGraph(dict)
+g.add_node("run", run)
+g.add_edge(START, "run")
+"""
+    assert point(scan(code), "send_note")["check"]["kind"] == kind
+
+
+@pytest.mark.parametrize("asks, kind", [('if interrupt({"to": to}) != "yes":', "person_approves"), ('interrupt({"to": to})\n    if not to:', "cannot_match")])
+def test_a_pretend_tool_that_waits_for_a_yes(scan, asks, kind):
+    code = PAUSED + f"""
+@tool
+def send_statement(to: str) -> str:
+    "Send the statement."
+    {asks}
+        return "cancelled"
+    return f"sent to {{to}}"
+"""
+    assert point(scan(code), "send_statement")["check"]["kind"] == kind
+
+
+def test_a_pause_that_some_ways_skip_is_not_an_approval(scan):
+    code = PAUSED + """
+def review(state):
+    if state["amount"] < 100:
+        return {}
+    interrupt("Refund?")
+    return {}
+def refund(state):
+    return requests.post("https://pay.example", json=state).json()
+g = StateGraph(dict)
+g.add_node("review", review)
+g.add_node("issue_refund", refund)
+g.add_edge(START, "review")
+g.add_edge("review", "issue_refund")
+"""
+    check = point(scan(code))["check"]
+    assert check == {"kind": "cannot_match", "note": "The run pauses for a person only in some cases, so it may get here without one"}
+    always = code.replace('    if state["amount"] < 100:\n        return {}\n', "")
+    assert point(scan(always))["check"]["kind"] == "person_approves"
+
+
+def test_an_agent_made_by_the_projects_own_function(scan):
+    code = PAUSED + """
+from langchain.agents import create_agent
+from langchain.agents.middleware import HumanInTheLoopMiddleware
+@tool
+def send_note(to: str):
+    "Send a note."
+    requests.post("https://x.example", json={"to": to})
+def make_agent(name, tools, middleware=None):
+    return create_agent("gpt-5", tools=tools, middleware=middleware or [])
+app = make_agent("notes", tools=[send_note], middleware=[HumanInTheLoopMiddleware(interrupt_on={"send_note": True})])
+"""
+    assert point(scan(code), "send_note")["check"] == {"kind": "person_approves", "note": "A person approves each one"}
+    dropped = code.replace(", middleware=middleware or [])", ")")
+    assert point(scan(dropped), "send_note")["check"]["kind"] == "not_recognised"
