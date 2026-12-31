@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.11.3: a pause or check only counts for what it covers
+
+**Before:** a check could be shown in front of an action it doesn't cover, and a real pause in a Google ADK workflow could be missed.
+
+**After:**
+
+- **A Google ADK callback is read for each tool.** If it lets one tool straight through, such as `if tool.name == "check_status": return None`, that tool no longer shows the check. The others say "runs before every tool but `check_status`, and can stop it".
+- **A tool that can finish before it asks is "Can't tell",** such as time off that is granted at once for two days or less. Giving up early with an error doesn't count as finishing.
+- **Google ADK workflows:** a step after `RequestInput` shows the pause when every way to it goes through that pause. If there is a way round, it is "Can't tell".
+- **Code the model writes no longer shows a tool callback in front of it.** Google ADK only runs those callbacks for tools.
+- **A limit of 1 is read as a limit,** in Python and TypeScript. Before, `if amount > 1` in front of a pause was taken for "is there an amount?".
+- **A step that starts another run says so,** and is under "You decide". Before, a step that called the AI and also started a background run was under "Only calls the AI".
+
+"Add your first check" changes too:
+
+- **For a graph step, it names what the step reads from the graph's state.** Before, it could name the inputs of a function that the step calls.
+- **It isn't offered for a step of a Google ADK workflow.** The VSL check for Google ADK runs in front of tools, so there it would never have run.
+
+The report format is unchanged.
+
 ## 0.11.2: "Pauses for a person"
 
 **Before:** the report said "A person approves". That is a promise, and reading code can't prove it.

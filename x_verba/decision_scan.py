@@ -175,6 +175,7 @@ class Action:
     role_note: str = ""
     models: list[str] = field(default_factory=list)
     display: str = ""
+    state: list[str] = field(default_factory=list)  # for a step of a graph: the parts of the graph's state it reads
     routes: list[dict[str, Any]] = field(default_factory=list)  # each agent or graph that can run it, with the checks on that way in
 
     @property
@@ -1236,6 +1237,7 @@ class DecisionScan:
         self.adk_agents: dict[int, dict[str, Any]] = {}  # by the call that makes the agent
         self.adk_handovers: list[tuple[Action, Module, Any]] = []
         self.adk_callbacks: set[int] = set()
+        self.adk_runners: set[int] = set()  # code executors: they run the model's code without calling a tool
         self._confirms = True  # whether anything here asks a person to confirm: most projects don't, and looking is slow
 
     # ---- reading ---------------------------------------------------------------------------
@@ -1465,7 +1467,7 @@ class DecisionScan:
             action.effect, action.why = "reads", "only calculates"
         elif by_name == "changes" and (call is not None or soft):
             action.effect = "changes"
-            action.why = "sends data to a web service (HTTP POST)" if posts else f"calls `{self._last(call)}`" if call is not None else soft[0].detail
+            action.why = "sends data to a web service (HTTP POST)" if posts else self._done_by(call) if call is not None else soft[0].detail
         elif by_name == "changes" and helper:  # two separate signs that agree
             strong = [helper]
             action.effect, action.why = "changes", f"its name says so, and so does something it uses ({helper.detail})"
@@ -1476,7 +1478,7 @@ class DecisionScan:
         elif posts:
             action.effect, action.why = "unsure", "sends data to a web service (HTTP POST)"
         elif call is not None:
-            action.effect, action.why = "unsure", f"calls `{self._last(call)}`"
+            action.effect, action.why = "unsure", self._done_by(call)
         elif helper:
             action.effect, action.why = "unsure", f"something it uses may change things ({helper.detail})"
         elif soft:
@@ -1514,6 +1516,14 @@ class DecisionScan:
     @staticmethod
     def _last(call: ast.Call) -> str:
         return dotted_name(call.func).split(".")[-1] or getattr(call.func, "attr", "")
+
+    def _done_by(self, call: ast.Call) -> str:
+        return "starts another run" if self._starts_a_run(call) else f"calls `{self._last(call)}`"
+
+    @staticmethod
+    def _starts_a_run(call: ast.Call) -> bool:
+        """`client.runs.create(thread_id, "publish")`: work that goes on by itself. OpenAI's `threads.runs` is only a way to call the AI."""
+        return bool(re.search(r"(?<!threads)\.runs\.(create|create_batch|createBatch|stream|wait)$", dotted_name(call.func)))
 
     def _hands_code_on(self, function: Function) -> str:
         """`executeInSandbox(code)`: the AI writes the code, and something we can't judge runs it."""
@@ -2187,6 +2197,8 @@ class DecisionScan:
                 return self._nothing_to_ask(function, test.left, holds != turned, tool)
             return self._nothing_to_ask(function, test.left, holds == turned, tool)
         name = written(test)
+        if "resume_inputs" in name + written(function.module.assigns.get(function.node, {}).get(name)):  # Google ADK runs the step again with the person's answer
+            return holds
         if FLAGS.search(name):  # a setting, not something to approve
             return holds and bool(SAID_YES.search(name)) and not AUTOMATIC.search(name)
         return not holds and (tool or self._comes_in(function, test))
@@ -2453,10 +2465,11 @@ class DecisionScan:
             return self.actions[-1]
         action = Action(name, "tool_call", function.module, function.node.lineno, framework, function, node_fn=function.name)
         action.params = function.params if node["tool"] else self._node_params(function)
+        action.state = [] if node["tool"] else self._state_fields(function)
         action.checks += before
         self._classify(action)
         if acts is not None and action.why == "the code and the name don't say":
-            action.why = f"calls `{self._last(acts)}`"
+            action.why = self._done_by(acts)
         self.actions.append(action)
         return action
 
@@ -2481,6 +2494,7 @@ class DecisionScan:
         home, line = (function.module, function.node.lineno) if function else (module, node["line"])
         action = Action(name, "tool_call", home, line, LANGGRAPH, function, node_fn=function.name if function else name)
         action.checks += before
+        action.state = self._state_fields(function) if function and not node.get("tool") else []
         action.effect, action.why = "unsure", why
         if not why and function:
             if pause := self._pauses(function):
@@ -2489,7 +2503,7 @@ class DecisionScan:
                 if stops and verb_effect(name) == "changes" and not asks_a_person(name):  # `execute_purchase` stops itself until a person has said yes
                     action.checks.append(self._pause_check(function, pause, function.module, pause, tool=True))
             elif acts is not None:
-                action.why = f"calls `{self._last(acts)}`"
+                action.why = self._done_by(acts)
             elif outside := self.effects.acts_outside(function):
                 action.why = f"calls `{outside}`"
             elif handed := self._handed(function):
@@ -2512,6 +2526,8 @@ class DecisionScan:
 
     def _acts(self, module: Module, call: ast.Call) -> bool:
         """A call to something whose name says it changes things: `crm.update_customer(...)`."""
+        if self._starts_a_run(call):
+            return True
         last = dotted_name(call.func).split(".")[-1] or getattr(call.func, "attr", "")
         if self.repo.origin(module, call.func).startswith(("langchain", "langgraph")) or not last or last[:1].isupper():
             return False
@@ -2590,6 +2606,26 @@ class DecisionScan:
             if key and key not in keys and key not in {"messages", "decision_id", "vsl_denial", "vslDenial"}:
                 keys.append(key)
         return keys
+
+    @staticmethod
+    def _state_fields(function: Function) -> list[str]:
+        """The parts of the graph's state a step reads: `state["order"]`, `state.get("order")`, `state.order`, `({ order }) => ...`."""
+        given = function.node.args
+        state = next((a.arg for a in [*given.posonlyargs, *given.args] if a.arg not in {"self", "cls"}), "state")
+        taken = getattr(function.node, "fields", None)  # TypeScript can take them apart on the way in, and then there is no `state` to read
+        found = [(0, 0, key) for key in taken or []]
+        called = {id(n.func) for n in own_nodes(function.node) if isinstance(n, ast.Call)}
+        for node in own_nodes(function.node) if taken is None else []:
+            key = None
+            if isinstance(node, ast.Subscript) and dotted_name(node.value) == state and isinstance(node.ctx, ast.Load):
+                key = text_of(node.slice)
+            elif isinstance(node, ast.Call) and dotted_name(node.func) == f"{state}.get" and node.args:
+                key = text_of(node.args[0])
+            elif isinstance(node, ast.Attribute) and dotted_name(node.value) == state and isinstance(node.ctx, ast.Load) and id(node) not in called:
+                key = node.attr
+            if key:
+                found.append((node.lineno, node.col_offset, key))
+        return [k for k in dict.fromkeys(key for _, _, key in sorted(found, key=lambda f: f[:2])) if k not in {"decision_id", "vsl_denial", "vslDenial"}]
 
     # ---- VSL -------------------------------------------------------------------------------
 
@@ -2832,7 +2868,7 @@ class DecisionScan:
         """Whether it only asks if a value is there and well formed: `x is None`, `amount <= 0`, `"@" not in to`."""
         if isinstance(node.left, ast.Constant) and isinstance(node.left.value, str) and all(isinstance(o, (ast.In, ast.NotIn)) for o in node.ops):
             return True
-        return all(isinstance(c, ast.Constant) and c.value in (None, "", True, False, 0) for c in node.comparators)
+        return all(isinstance(c, ast.Constant) and (c.value in (None, "", 0) or c.value is True) for c in node.comparators)  # 1 == True in Python, and `days <= 1` is a real limit
 
     @staticmethod
     def _only_length(node: ast.Compare, function: Function) -> bool:

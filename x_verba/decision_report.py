@@ -186,7 +186,8 @@ ADAPTERS = {
 def _first_check(matter: list["Action"]) -> Optional[dict[str, str]]:
     """A rule to paste in front of one action that has none, the hardest to undo first."""
     order = {"irreversible": 0, "scope_escalation": 1, "external_side_effect": 2}
-    ready = [a for a in matter if check_seen(a)["kind"] in {"not_recognised", "cannot_match"} and a.framework in ADAPTERS and a.function]
+    ready = [a for a in matter if check_seen(a)["kind"] in {"not_recognised", "cannot_match"} and a.framework in ADAPTERS and a.function
+             and not (a.framework == ADK and a.node_fn)]  # the ADK gate sits in front of tools, and a workflow step isn't one
     if not ready:
         return None
     action = sorted(ready, key=lambda a: order.get(a.kind, 3))[0]
@@ -202,13 +203,13 @@ def _first_check(matter: list["Action"]) -> Optional[dict[str, str]]:
         slug = f"action_{slug}"
     helper = {OPENAI: ", VSLToolGate", CREWAI: ", VSLToolGate", ADK: ", VSLToolGate", LANGCHAIN: ", VSLToolMiddleware", LANGGRAPH: ", gated_node"}[framework]
     identity = "" if framework in {LANGCHAIN, LANGGRAPH} else f'identity_key="{(action.agent_var or "my-agent").replace("_", "-")}"'
-    has = "state has" if on_graph else 'request["args"] has' if framework == LANGCHAIN else "request has"
-    fields = ", ".join(action.params) or "what the model asked for"
+    given = 'request["args"]' if framework == LANGCHAIN else "request"
+    has = _what_a_step_has(action) if on_graph else f"{given} has: {', '.join(action.params) or 'what the model asked for'}"
     code = f"""from vsl_core import Invariant
 from {package} import {adapter}{helper}
 
 async def {slug}_allowed({'state' if on_graph else 'request'}):
-    # Your rule goes here. {has}: {fields}
+    # Your rule goes here. {has}
     return False  # stops every call until you write the rule
 
 check = {adapter}({identity}).compile_invariant(Invariant(
@@ -249,10 +250,16 @@ check = {adapter}({identity}).compile_invariant(Invariant(
     return {"action": action.name, "construct": "Invariant", "where": where, "language": "python", "install": install, "example": code}
 
 
+def _what_a_step_has(action: "Action") -> str:
+    """A step of a graph is given the graph's state. We name the parts it reads, and never the inputs of something it calls."""
+    return f"state has: {', '.join(action.state)}" if action.state else "state is your graph's state"
+
+
 def _first_check_in_typescript(action: "Action") -> dict[str, str]:
     on_graph = bool(action.node_fn)
     slug = re.sub(r"[^a-z0-9]+", "-", action.name.lower()).strip("-") or "action"
     given = "state" if on_graph else "input"
+    has = _what_a_step_has(action) if on_graph else f"input has: {', '.join(action.params) or 'what the model asked for'}"
     code = f"""import {{ Invariant }} from "@supersemantics/vsl-core";
 import {{ LangGraphAdapter{', gatedNode' if on_graph else ''} }} from "@supersemantics/vsl-langgraph";
 
@@ -260,7 +267,7 @@ const check = new LangGraphAdapter().compileInvariant(new Invariant({{
   name: "{slug}-allowed",
   description: {_quoted(plain_name(action) + ": only when the rule allows it.")},
   rule: async ({given}) => {{
-    // Your rule goes here. {given} has: {", ".join(action.params) or "what the model asked for"}
+    // Your rule goes here. {has}
     return false; // stops every call until you write the rule
   }},
 }}));
