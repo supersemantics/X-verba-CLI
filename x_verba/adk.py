@@ -9,7 +9,8 @@ code. And a check on tools is a callback on the agent, not something on the tool
 from __future__ import annotations
 
 import ast
-from typing import TYPE_CHECKING, Any, Iterator, Optional
+import re
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
 
 from .decision_scan import (
     ADK, ANY_SQL, OUTSIDE, PAUSE, PAUSE_SOME, READ_VERBS, RUNS_CODE, WRITES, Action, Check, Function, Module, dotted_name, keyword, own_nodes, root_name, text_of,
@@ -394,16 +395,17 @@ def read_agents(scan: "DecisionScan", module: Module) -> None:
         if not tools and given is not None and not isinstance(given, (ast.List, ast.Constant)):  # filled in somewhere we didn't follow
             label = dotted_name(given.func if isinstance(given, ast.Call) else given).split(".")[-1] or "a list"
             tools.append(scan._outside(f"Tools in {label}", ("unsure", "they are added while the program runs", ""), module, given.lineno, ADK))
-        tools += _executor(scan, module, call)
         tools = [t for t in {id(t): t for t in tools}.values()]
-        agent["tools"] = tools
+        runners = _executor(scan, module, call)
+        scan.adk_runners |= {id(t) for t in runners}
+        agent["tools"] = tools + runners
         callbacks = _callbacks(scan, module, call, "before_tool_callback", variable)
-        checks = [c for node, home in callbacks for c in _callback_checks(scan, home, node)]
+        checks = [_callback_check(scan, home, node) for node, home in callbacks]
         for tool in tools:
             if tool.type != "tool_call":
                 continue
             tool.agent_var = tool.agent_var or variable
-            covered = [check for check, names in checks if names is None or tool.name in names]
+            covered = [check for look in checks if (check := look(tool.name)) is not None]
             tool.routes.append({"module": module, "call": call, "checks": covered, "callbacks": [node for node, _ in callbacks]})
         scan.adk_callbacks |= {id(node) for node, _ in callbacks}
         for word, looks_at in (("before_model_callback", "what goes to the model"), ("before_agent_callback", "whether the agent starts")):
@@ -476,10 +478,12 @@ def settle(scan: "DecisionScan") -> None:
             action.effect, action.why = "unsure", f"we saw nothing that {plain} changes"
     scan._confirms = any(isinstance(n, ast.Attribute) and n.attr == "request_confirmation" for m in scan.repo.modules for n in m.nodes)
     plugins = [c for module in scan.repo.modules for c in _plugin_checks(scan, module)]
+    _workflow_pauses(scan)
     for action in scan.actions:
         if action.framework != ADK or action.type != "tool_call":
             continue
-        action.checks += [check for check, names in plugins if names is None or action.name in names]
+        if id(action) not in scan.adk_runners and not action.node_fn:  # ADK runs these checks in front of the tools the model calls, and nothing else
+            action.checks += [check for look in plugins if (check := look(action.name)) is not None]
         if action.function is not None:
             asked = _asks_first(scan, action.function)
             if asked:
@@ -530,50 +534,147 @@ def _can_stop(function: Function) -> bool:
                for n in own_nodes(function.node))
 
 
-def _names_checked(scan: "DecisionScan", function: Function) -> Optional[set[str]]:
-    """The tools a callback singles out by name, or None if it looks at all of them."""
-    module, given = function.module, function.node.args
-    first = [a.arg for a in [*given.posonlyargs, *given.args, *given.kwonlyargs] if a.arg not in {"self", "cls"}]
-    tool = "tool" if "tool" in first else first[0] if first else "tool"
-    same = {f"{tool}.name"} | {n for n, v in module.assigns.get(function.node, {}).items() if dotted_name(v) == f"{tool}.name" or (
-        isinstance(v, ast.Call) and any(dotted_name(x) == f"{tool}.name" or text_of(x) == "name" for x in v.args))}
-    names: set[str] = set()
-    for node in own_nodes(function.node):
-        if not isinstance(node, ast.Compare) or not any(dotted_name(s) in same for s in [node.left, *node.comparators]):
-            continue
-        for side in [node.left, *node.comparators]:
-            if dotted_name(side) in same:
-                continue
-            one = scan.repo.string(module, side)
-            table, home = scan.repo.value(module, side)
-            keys = [k for k in table.keys if k] if isinstance(table, ast.Dict) else [i for i, _ in scan.repo.items(home, table)] if one is None else []
-            names |= {n for n in ([one] if one else [scan.repo.string(home, k) for k in keys]) if n}
-    return names or None
+class _Callback:
+    """A `before_tool_callback`, read for one tool at a time: `if tool.name == "status": return None` lets that tool through, and no other."""
+
+    OTHER = "\0"  # stands for any tool the callback doesn't name
+
+    def __init__(self, scan: "DecisionScan", function: Function):
+        self.scan, self.function, given = scan, function, function.node.args
+        first = [a.arg for a in [*given.posonlyargs, *given.args, *given.kwonlyargs] if a.arg not in {"self", "cls"}]
+        tool = "tool" if "tool" in first else first[0] if first else "tool"
+        self.local = function.module.assigns.get(function.node, {})
+        self.same = {f"{tool}.name"} | {n for n, v in self.local.items() if dotted_name(v) == f"{tool}.name" or (
+            isinstance(v, ast.Call) and any(dotted_name(x) == f"{tool}.name" or text_of(x) == "name" for x in v.args))}
+        self.named: set[str] = set()
+        for node in own_nodes(function.node):
+            if isinstance(node, ast.Compare):
+                for side in [node.left, *node.comparators] if any(dotted_name(s) in self.same for s in [node.left, *node.comparators]) else []:
+                    self.named |= self._listed(side)[0] if dotted_name(side) not in self.same else set()
+
+    def _listed(self, node: ast.AST) -> tuple[set[str], bool]:
+        """The names in `"refund"`, `{"refund", "pay"}` or `RISKY`, and whether those are all of them."""
+        scan, module = self.scan, self.function.module
+        one = scan.repo.string(module, node)
+        if one is not None:
+            return {one}, True
+        table, home = scan.repo.value(module, node)
+        if isinstance(table, ast.Call) and dotted_name(table.func) in {"set", "frozenset", "list", "tuple"} and len(table.args) == 1:
+            table, home = scan.repo.value(home, table.args[0])
+        if not isinstance(table, (ast.Dict, ast.List, ast.Tuple, ast.Set)):
+            return set(), False
+        keys = [(k, home) for k in table.keys] if isinstance(table, ast.Dict) else list(scan.repo.items(home, table))
+        found = [scan.repo.string(where, k) if k is not None else None for k, where in keys]
+        return {n for n in found if n}, None not in found
+
+    def means(self, test: ast.AST, name: str, hops: int = 4) -> Optional[bool]:
+        """What a test comes to for this tool, or None if something else decides it."""
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            inner = self.means(test.operand, name, hops)
+            return None if inner is None else not inner
+        if isinstance(test, ast.BoolOp):
+            parts, settles = [self.means(part, name, hops) for part in test.values], isinstance(test.op, ast.Or)
+            return settles if settles in parts else None if None in parts else not settles
+        if isinstance(test, ast.Name) and hops and test.id in self.local:
+            return self.means(self.local[test.id], name, hops - 1)
+        if isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute) and dotted_name(test.func.value) in self.same and len(test.args) == 1:
+            part = text_of(test.args[0])
+            return None if part is None or test.func.attr not in {"startswith", "endswith"} else getattr(name, test.func.attr)(part)
+        if not isinstance(test, ast.Compare) or len(test.ops) != 1:
+            return None
+        left, right, how = test.left, test.comparators[0], test.ops[0]
+        if dotted_name(right) in self.same and isinstance(how, (ast.In, ast.NotIn)):  # "delete" in tool.name
+            part = text_of(left)
+            return None if part is None else (part in name) == isinstance(how, ast.In)
+        if not {dotted_name(left), dotted_name(right)} & self.same or not isinstance(how, (ast.Eq, ast.NotEq, ast.In, ast.NotIn)):
+            return None
+        names, all_of_them = self._listed(right if dotted_name(left) in self.same else left)
+        if name not in names and not all_of_them:
+            return None
+        return (name in names) == isinstance(how, (ast.Eq, ast.In))
+
+    def reaches(self, name: str, line: Optional[int] = None) -> bool:
+        """Whether it can stop this tool or, with `line`, whether it can get to that line."""
+        def answers(value: Optional[ast.AST]) -> bool:
+            if isinstance(value, ast.IfExp):
+                known = self.means(value.test, name)
+                return any(answers(part) for part, taken in ((value.body, True), (value.orelse, False)) if known is None or known is taken)
+            return value is not None and not (isinstance(value, ast.Constant) and value.value is None)
+
+        def there(part: ast.AST) -> bool:
+            if line is not None:
+                return any(getattr(n, "lineno", 0) == line for n in ast.walk(part))
+            return isinstance(part, ast.Raise) or (isinstance(part, ast.Return) and answers(part.value))
+
+        def walk(body: list[Any]) -> tuple[bool, bool]:
+            """Whether these lines get there, and whether the code goes on after them."""
+            got = False
+            for part in body:
+                if isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                if isinstance(part, ast.If):
+                    known = self.means(part.test, name)
+                    ways = [walk(lines) for lines, taken in ((part.body, True), (part.orelse, False)) if known is None or known is taken]
+                    got, on = got or there(part.test) or any(w[0] for w in ways), any(w[1] for w in ways)
+                elif isinstance(part, ast.Try):
+                    ways = [walk([*part.body, *part.orelse]), *(walk(h.body) for h in part.handlers)]
+                    last = walk(part.finalbody)
+                    got, on = got or last[0] or any(w[0] for w in ways), last[1] and any(w[1] for w in ways)
+                elif isinstance(part, (ast.With, ast.AsyncWith)):
+                    inner = walk(part.body)
+                    got, on = got or inner[0] or any(there(i) for i in part.items), inner[1]
+                elif isinstance(part, (ast.For, ast.AsyncFor, ast.While, ast.Match)):
+                    inside = [c.body for c in part.cases] if isinstance(part, ast.Match) else [part.body, part.orelse]
+                    got, on = got or any(walk(lines)[0] for lines in inside), True
+                else:
+                    got, on = got or there(part), not isinstance(part, (ast.Return, ast.Raise))
+                if not on:
+                    return got, False
+            return got, True
+
+        return isinstance(self.function.node.body, list) and walk(self.function.node.body)[0]
+
+    def passes_over(self) -> list[str]:
+        """The tools it names only to let them through."""
+        return sorted(n for n in self.named if not self.reaches(n)) if self.reaches(self.OTHER) else []
+
+    def stops(self, name: str, who: str) -> Optional[str]:
+        """What to say about it in front of this tool, or None if it can't stop it."""
+        if not self.reaches(name):
+            return None
+        if not self.reaches(self.OTHER):
+            return f"{who} runs before it, and can stop it"
+        skipped = [f"`{n}`" for n in self.passes_over()]
+        but = f" but {' and '.join(skipped)}" if 0 < len(skipped) < 3 else f" but the {len(skipped)} it skips" if skipped else ""
+        return f"{who} runs before every tool{but}, and can stop it. We can't tell what it checks"
 
 
-def _callback_checks(scan: "DecisionScan", module: Module, node: ast.AST) -> list[tuple[Check, Optional[set[str]]]]:
-    """The check a `before_tool_callback` makes, with the tools it is for."""
+def _callback_check(scan: "DecisionScan", module: Module, node: ast.AST) -> Callable[[str], Optional[Check]]:
+    """The check a `before_tool_callback` makes in front of the tool with a given name."""
     if isinstance(node, ast.Call) and scan._is_vsl(module, node.func):
-        return []  # read with the other VSL gates
+        return lambda name: None  # read with the other VSL gates
     function = _callback_function(scan, module, node)
-    where = f"{module.path}:{getattr(node, 'lineno', 0)}"
     if function is None:
-        name = dotted_name(node.func if isinstance(node, ast.Call) else node).split(".")[-1]
-        return [(Check("own", "loose", "before_tool_callback", where, note=f"{f'`{name}`' if name else 'A callback'} runs before every tool. We couldn't read what it checks"), None)]
-    asked = _asks_first(scan, function)
-    if not _can_stop(function) and not asked:
-        return []
-    names = _names_checked(scan, function)
-    where = f"{function.module.path}:{function.node.lineno}"
-    if asked:
-        note = f"We saw a pause before this, in `{function.name}`" + (". Can it be skipped?" if asked[1] else ", when its own rule asks for it. Does the rule cover every case?"
-                                                                  if names else ", and code that can skip it. Do you know when it does?")
-        return [(Check("framework", "approval", "request_confirmation", where, complete=asked[1] or bool(names), note=note), names)]
-    note = f"`{function.name}` runs before " + ("it, and can stop it" if names else "every tool, and can stop it. We can't tell what it checks")
-    return [(Check("own", "hook", "before_tool_callback", where, note=note), names)]
+        called = dotted_name(node.func if isinstance(node, ast.Call) else node).split(".")[-1]
+        unread = Check("own", "loose", "before_tool_callback", f"{module.path}:{getattr(node, 'lineno', 0)}",
+                       note=f"{f'`{called}`' if called else 'A callback'} runs before every tool. We couldn't read what it checks")
+        return lambda name: unread
+    callback, where = _Callback(scan, function), f"{function.module.path}:{function.node.lineno}"
+
+    def look(name: str) -> Optional[Check]:
+        asked = _asks_first(scan, function, callback=callback, name=name)
+        if asked and callback.reaches(name, asked[0]):
+            singled = not callback.reaches(callback.OTHER, asked[0])
+            note = f"We saw a pause before this, in `{function.name}`" + (". Can it be skipped?" if asked[1] else ", when its own rule asks for it. Does the rule cover every case?"
+                                                                      if singled else ", and code that can skip it. Do you know when it does?")
+            return Check("framework", "approval", "request_confirmation", where, complete=asked[1] or singled, note=note)
+        note = callback.stops(name, f"`{function.name}`")
+        return Check("own", "hook", "before_tool_callback", where, note=note) if note else None
+
+    return look
 
 
-def _plugin_checks(scan: "DecisionScan", module: Module) -> Iterator[tuple[Check, Optional[set[str]]]]:
+def _plugin_checks(scan: "DecisionScan", module: Module) -> Iterator[Callable[[str], Optional[Check]]]:
     """A plugin of the project's own covers every agent that runs in the app."""
     for node in module.nodes:
         if not isinstance(node, ast.Call) or keyword(node, "plugins") is None:
@@ -583,13 +684,126 @@ def _plugin_checks(scan: "DecisionScan", module: Module) -> Iterator[tuple[Check
             kind, where = scan._class_named(there, made.func) if isinstance(made, ast.Call) else (None, there)
             function = where.functions.get(f"{kind.name}.before_tool_callback") if kind is not None else None
             if function is not None and _can_stop(function):
-                names = _names_checked(scan, function)
-                yield Check("own", "hook", "before_tool_callback", f"{where.path}:{function.node.lineno}",
-                            note=f"The plugin `{kind.name}` runs before " + ("it, and can stop it" if names else "every tool, and can stop it. We can't tell what it checks")), names
+                def look(name: str, callback: _Callback = _Callback(scan, function), who: str = f"The plugin `{kind.name}`", at: str = f"{where.path}:{function.node.lineno}") -> Optional[Check]:
+                    note = callback.stops(name, who)
+                    return Check("own", "hook", "before_tool_callback", at, note=note) if note else None
+                yield look
 
 
-def _asks_first(scan: "DecisionScan", function: Function, hops: int = 2) -> Optional[tuple[int, bool]]:
-    """Where a tool calls `request_confirmation`, itself or through a helper, and whether it does so every time."""
+def _workflow_edges(scan: "DecisionScan", module: Module, edges: Optional[ast.AST]) -> Optional[list[tuple[Any, Any]]]:
+    """Which step leads to which in `Workflow(edges=[("START", check, {"ok": pay, "no": refuse})])`, or None if we can't read all of them."""
+    def step(node: ast.AST, home: Module) -> Any:
+        if text_of(node) == "START" or scan.repo.origin(home, node).endswith(".START"):
+            return "START"
+        found, there = node, home
+        for _ in range(4):
+            if isinstance(found, ast.Call) and id(found) not in scan.adk_agents and (inner := keyword(found, "func", "node_like") or (found.args[0] if found.args else None)) is not None:
+                found = inner  # node(pay), FunctionNode(func=pay)
+            function = scan.repo.function(there, found, found) if isinstance(found, (ast.Name, ast.Attribute)) else None
+            if function is not None:
+                return id(function.node)
+            value, there = follow(scan, there, found)
+            if value is None or value is found:
+                break
+            found = value
+        return id(next(_agent_calls(scan, home, node), None) or found)
+
+    def spread(node: ast.AST, home: Module) -> Optional[list[Any]]:
+        value, there = (node, home) if scan.repo.function(home, node, node) is not None else follow(scan, home, node)
+        if not isinstance(value, (ast.Tuple, ast.List, ast.Dict)):
+            return [step(node, home)] if value is not None else None
+        parts = value.values if isinstance(value, ast.Dict) else value.elts
+        inner = [None if isinstance(p, ast.Starred) else spread(p, there) for p in parts]
+        return None if None in inner or (isinstance(value, ast.Dict) and None in value.keys) else [s for part in inner for s in part]
+
+    given, home = follow(scan, module, edges) if edges is not None else (None, module)
+    if not isinstance(given, (ast.List, ast.Tuple)):
+        return None
+    found: list[tuple[Any, Any]] = []
+    for item in given.elts:
+        chain, there = follow(scan, home, item)
+        if isinstance(chain, ast.Call) and dotted_name(chain.func).split(".")[-1] == "Edge":
+            ends = [keyword(chain, "from_node"), keyword(chain, "to_node")]
+        elif isinstance(chain, ast.Tuple):
+            ends = chain.elts
+        else:
+            return None
+        steps = [spread(end, there) if end is not None and not isinstance(end, ast.Starred) else None for end in ends]
+        if None in steps:
+            return None
+        found += [(a, b) for before, after in zip(steps, steps[1:]) for a in before for b in after]
+    return found
+
+
+def _workflow_pauses(scan: "DecisionScan") -> None:
+    """`(review, ask_a_person, pay)`: the steps after a pause. It counts only if every way to the step goes through one."""
+    workflows = [a for a in scan.adk_agents.values() if a["kind"] == "Workflow"]
+    by_itself = {id(f.node) for m in scan.repo.modules for n in m.nodes if workflows and isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "run_node" and n.args
+                 for f in [scan.repo.function(m, n.args[0], n)] if f is not None}  # ctx.run_node(pay): started from code, whatever the edges say
+    for agent in workflows:
+        steps = {id(a.function.node): a for a in agent["tools"] if a.function is not None}
+        pausing = {key: scan._pause_check(a.function, line, a.function.module, line, leaving=True) for key, a in steps.items() if (line := scan._pauses(a.function))}
+        edges = _workflow_edges(scan, agent["module"], keyword(agent["call"], "edges")) if pausing else None
+        if edges is None:
+            continue
+        ahead: dict[Any, Optional[Check]] = {}  # the pause every way to a step goes through, as far as we have followed them
+        for _ in range(len({end for edge in edges for end in edge}) + 1):
+            for target in {b for _, b in edges}:
+                ways = [pausing.get(a) or (None if a == "START" or not any(b == a for _, b in edges) else ahead.get(a, "not yet")) for a, b in edges if b == target and a != target]
+                ways = [w for w in ways if w != "not yet"]
+                if ways:
+                    ahead[target] = None if None in ways else min(ways, key=lambda c: c.complete)
+        for key, action in steps.items():
+            check = ahead.get(key)
+            if check is not None and key not in by_itself:
+                if action.node_fn:
+                    action.checks.append(check)
+                else:  # a tool the model can call too: this is only one of the ways to it
+                    action.routes.append({"module": agent["module"], "call": agent["call"], "checks": [check]})
+
+
+REFUSES = re.compile(r"error|invalid|fail|reject|den(y|ied)|declin|refus|cannot|can't|\bnot\b|not_|\bno\b|missing|unknown|unauthori|forbidden|exceed|unable|unsupported|\bmust\b|required", re.I)
+
+
+def _refuses(value: Optional[ast.AST]) -> bool:
+    """`return {"error": "No such order"}`: the tool gave up, so there was nothing to ask about."""
+    if value is None or (isinstance(value, ast.Constant) and not value.value):
+        return True
+    keys: set[int] = set()
+    for node in ast.walk(value):
+        if isinstance(node, ast.Dict):
+            for key, given in zip(node.keys, node.values):
+                keys.add(id(key))
+                empty = isinstance(given, ast.Constant) and not given.value
+                if (isinstance(given, ast.Constant) and given.value is False) or (REFUSES.search(text_of(key) or "") and not empty):
+                    return True  # {"success": False}, {"error": reason}
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in keys and REFUSES.search(node.value):
+            return True
+        elif isinstance(node, (ast.Name, ast.Attribute)) and REFUSES.search(node.id if isinstance(node, ast.Name) else node.attr):
+            return True
+    return False
+
+
+def _left_without_asking(scan: "DecisionScan", function: Function, way_out: ast.If) -> bool:
+    """`if days <= 2: return {"status": "ok"}` before the tool asks: whether it did, or granted, something that nobody was asked about."""
+    value = way_out.body[-1].value
+    acts = lambda f: any(e.strong or e.kind == "http" for e in scan.effects.of(f))  # noqa: E731
+    if any(isinstance(n, ast.Call) for n in ast.walk(ast.Module(way_out.body[:-1], []))):
+        return True
+    for node in ast.walk(value) if value is not None else []:
+        if isinstance(node, ast.Call):
+            helper = scan.repo.function(function.module, node.func, node)
+            if acts(helper) if helper is not None else scan._acts(function.module, node):  # we can read `email_required()`, so its name doesn't count
+                return True
+    if _refuses(value) or scan._nothing_to_ask(function, way_out.test, True, True):
+        return False
+    return not acts(function)  # its real work comes after the pause, so it left without doing it
+
+
+def _asks_first(scan: "DecisionScan", function: Function, hops: int = 2, callback: Optional[_Callback] = None, name: str = "") -> Optional[tuple[int, bool]]:
+    """Where a tool calls `request_confirmation`, itself or through a helper, and whether it does so every time.
+
+    With `callback`: the same for a callback, when it runs for the tool `name`. There, giving back nothing lets the tool run."""
     module = function.module
     calls = [n for n in own_nodes(function.node) if isinstance(n, ast.Call)]
     call, sure = next((n for n in calls if isinstance(n.func, ast.Attribute) and n.func.attr == "request_confirmation"), None), True
@@ -607,8 +821,8 @@ def _asks_first(scan: "DecisionScan", function: Function, hops: int = 2) -> Opti
     def about_the_answer(test: ast.AST) -> bool:
         """`if not tool_context.tool_confirmation:` only asks whether the person has answered yet."""
         parts = test.values if isinstance(test, ast.BoolOp) else [test]
-        return all(any((isinstance(n, ast.Attribute) and n.attr in {"tool_confirmation", "confirmed"}) or (isinstance(n, ast.Name) and n.id in answers)
-                       for n in ast.walk(part)) for part in parts)
+        return all((callback is not None and callback.means(part, name) is not None) or any(
+            (isinstance(n, ast.Attribute) and n.attr in {"tool_confirmation", "confirmed"}) or (isinstance(n, ast.Name) and n.id in answers) for n in ast.walk(part)) for part in parts)
 
     always, inner, current = sure, call, module.parents.get(call)
     while current is not None and current is not function.node:
@@ -618,9 +832,12 @@ def _asks_first(scan: "DecisionScan", function: Function, hops: int = 2) -> Opti
             always = False  # `amount > 100 and not ask(...)`: the first part decides whether anybody is asked
         inner, current = current, module.parents.get(current)
     for node in own_nodes(function.node):  # an early way out that depends on a value
-        if isinstance(node, ast.If) and node.lineno < call.lineno and not about_the_answer(node.test) and node.body[-1].lineno < call.lineno:
-            if isinstance(node.body[-1], ast.Return) and any(isinstance(n, ast.Call) for n in ast.walk(ast.Module(node.body[:-1], []))):
-                always = False  # it did something and left, without asking
+        if isinstance(node, ast.If) and node.lineno < call.lineno and not about_the_answer(node.test) and node.body[-1].lineno < call.lineno and isinstance(node.body[-1], ast.Return):
+            value = node.body[-1].value
+            if callback is not None and (callback.means(node.test, name) is not None or not (value is None or (isinstance(value, ast.Constant) and value.value is None))):
+                continue  # it is about another tool, or it stops the tool
+            if callback is not None or _left_without_asking(scan, function, node):
+                always = False
     return call.lineno, always
 
 

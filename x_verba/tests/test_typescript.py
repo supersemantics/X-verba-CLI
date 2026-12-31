@@ -581,3 +581,26 @@ export const build = ({ model, db }) => createAgent({ model, tools: [createSaveT
 export const SAVE = "save_application";
 export function createSaveTool(db) { return tool((app) => db.applications.create({ data: app }), { name: SAVE, schema: Application }); }"""})
     assert point(report, "save_application")["check"] == {"kind": "person_approves", "note": "We saw a pause before this. Can it be skipped?"}
+
+
+@pytest.mark.parametrize("given, reads, says", [
+    ("state: State", "state.order.id, state.amount", "state has: order, amount"), ("{ order, amount }", "order.id, amount", "state has: order, amount"), ("state: State", "...load()", "state is your graph's state"),
+])
+def test_the_code_to_copy_names_what_the_step_reads(scan, given, reads, says):
+    first = scan(f"""import {{ StateGraph, START }} from "@langchain/langgraph";
+import {{ load }} from "./load";
+async function refundOrder(chargeRef: string, cents: number) {{ await fetch("https://pay.example/refunds", {{ method: "POST", body: chargeRef }}); }}
+const sendRefund = async ({given}) => {{ await refundOrder({reads}); return {{}}; }};
+export const graph = new StateGraph(S).addNode("sendRefund", sendRefund).addEdge(START, "sendRefund").compile();""")["how_to_fix"]["first_check"]
+    assert first["language"] == "typescript" and f"// Your rule goes here. {says}\n" in first["example"]
+
+
+def test_a_step_that_starts_another_run_says_so(scan):
+    step = point(scan("""import { StateGraph, START } from "@langchain/langgraph";
+import { ChatOpenAI } from "@langchain/openai";
+import { Client } from "@langchain/langgraph-sdk";
+const llm = new ChatOpenAI({ model: "gpt-4.1" });
+async function reflect(text: string) { const client = new Client(); const t = await client.threads.create(); await client.runs.create(t.thread_id, "reflection", { input: { text } }); }
+const rewrite = async (state) => { const text = (await llm.invoke(state.draft)).content; await reflect(text); return { draft: text }; };
+export const graph = new StateGraph(S).addNode("rewrite", rewrite).addEdge(START, "rewrite").compile();"""), "rewrite")
+    assert (step["group"], step["why"]) == ("you_decide", "starts another run")

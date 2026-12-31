@@ -1073,7 +1073,8 @@ def test_adk_workflow_steps_are_listed(scan):
                   "def ask(node_input):\n    yield RequestInput(message='ok?')\ndef pay(node_input):\n    requests.put('https://bank.example', json=node_input)\ndef refuse(node_input):\n    return node_input\n"
                   "judge = Agent(name='judge')\nroot_agent = Workflow(name='w', edges=[('START', parse, judge), (judge, {'ok': ask, 'no': refuse}), (ask, pay)])\n")
     assert names(report) == ["ask", "parse", "pay", "refuse"] and point(report, "ask")["group"] == "asks_a_person" and point(report, "pay")["group"] == "changes_something"
-    assert point(report, "pay")["check"]["kind"] == "cannot_match" and "actions this agent can take" in report["overview"]["found"]
+    assert point(report, "pay")["check"]["kind"] == "person_approves" and "actions this agent can take" in report["overview"]["found"]
+    assert "first_check" not in report["how_to_fix"]  # the ADK gate sits in front of tools, and these are steps
 
 
 def test_adk_guards_on_the_model_are_a_note(scan):
@@ -1358,7 +1359,7 @@ g.add_edge("review", "issue_refund")
 
 
 @pytest.mark.parametrize("rule, kind", [("if not AUTO_APPROVE:\n        interrupt('ok?')", "cannot_match"), ("state.approved or interrupt('ok?')", "person_approves"),
-                                        ("NEEDS_OK and interrupt('ok?')", "cannot_match"), ("if amount <= 0:\n        return 'no'\n    interrupt('ok?')", "person_approves")])
+                                        ("if amount > 1:\n        interrupt('ok?')", "cannot_match"), ("NEEDS_OK and interrupt('ok?')", "cannot_match"), ("if amount <= 0:\n        return 'no'\n    interrupt('ok?')", "person_approves")])
 def test_a_way_round_the_pause_inside_a_tool(scan, rule, kind):
     code = PAUSED + f"""
 @tool
@@ -1383,3 +1384,108 @@ def make_refund(url):
 app = create_agent("m", tools=[make_refund("https://pay.example")], middleware=[HumanInTheLoopMiddleware(interrupt_on={"issue_refund": True})])
 """
     assert point(scan(code))["check"] == {"kind": "person_approves", "note": "We saw a pause before this. Can it be skipped?"}
+
+
+# ---- 0.11.3 ----
+
+
+@pytest.mark.parametrize("reads, says", [
+    ('refund_order(state["order"]["id"], amount=state.get("amount"))', "state has: order, amount"),  # what the step reads, not the inputs of what it calls
+    ("refund_order(state.order_id, 5)", "state has: order_id"), ("refund_order(*load())", "state is your graph's state"),
+])
+def test_the_code_to_copy_names_what_the_step_reads(scan, reads, says):
+    code = ("import requests\nfrom langgraph.graph import START, StateGraph\nfrom orders import load\ndef refund_order(charge_ref, amount):\n    requests.post('https://pay.example/refunds', json={'r': charge_ref})\n"
+            f"def send_refund(state):\n    {reads}\n    return {{}}\ng = StateGraph(dict)\ng.add_node('send_refund', send_refund)\ng.add_edge(START, 'send_refund')\napp = g.compile()\n")
+    assert f"# Your rule goes here. {says}\n" in scan(code)["how_to_fix"]["first_check"]["example"]
+
+
+@pytest.mark.parametrize("call, says", [("client.runs.create(state['thread'], 'publish', input={})", ("you_decide", "starts another run")),
+                                        ("client.beta.threads.runs.create(thread_id='t', assistant_id='a')", None)])  # OpenAI: only a way to call the AI
+def test_a_step_that_starts_another_run_says_so(scan, call, says):
+    code = ("from langchain_openai import ChatOpenAI\nfrom langgraph.graph import START, StateGraph\nfrom services import client\nllm = ChatOpenAI(model='gpt-4.1')\n"
+            f"def rewrite(state):\n    text = llm.invoke(state['draft'])\n    {call}\n    return {{'draft': text.content}}\ng = StateGraph(dict)\ng.add_node('rewrite', rewrite)\ng.add_edge(START, 'rewrite')\napp = g.compile()\n")
+    step = point(scan(code), "rewrite")
+    assert (step["group"], step["why"]) == says if says else step["why"] != "starts another run"
+
+
+BLOCKS = "return {'error': 'no'}"
+
+
+@pytest.mark.parametrize("body, refund, lookup", [
+    (f"if tool.name == 'issue_refund':\n        return None\n    {BLOCKS}", "", "runs before every tool but `issue_refund`, and can stop it. We can't tell"),
+    (f"if tool.name in SAFE:\n        return\n    if args:\n        {BLOCKS}", "runs before every tool but `lookup_order`, and can stop it", ""),
+    (f"try:\n        if tool.name == 'issue_refund' or not args:\n            return None\n        {BLOCKS}\n    except Exception:\n        return None", "", "runs before every tool but"),
+    (f"if tool.name != 'issue_refund':\n        return None\n    {BLOCKS}", "runs before it, and can stop it", ""),
+    (f"risky = tool.name in {{'issue_refund'}}\n    if not risky:\n        return None\n    {BLOCKS}", "runs before it, and can stop it", ""),
+    (f"if tool.name not in SAFE:\n        {BLOCKS}", "runs before every tool but `lookup_order`, and can stop it", ""),
+    (f"if tool.name == 'issue_refund' and args['amount'] < 100:\n        return None\n    {BLOCKS}", "runs before every tool, and can stop it", "runs before every tool, and can stop it"),
+    (f"if tool.name.startswith('lookup_'):\n        return None\n    {BLOCKS}", "runs before every tool, and can stop it", ""),
+    (f"if tool.name in allowed():\n        return None\n    {BLOCKS}", "runs before every tool, and can stop it", "runs before every tool, and can stop it"),
+    (f"return {{'error': 'no'}} if tool.name == 'issue_refund' else None", "runs before it, and can stop it", ""),
+])
+def test_adk_a_callback_that_lets_some_tools_through(scan, body, refund, lookup):
+    report = scan(ADK + "SAFE = {'lookup_order'}\n" + GUARD.replace("BODY", body) + REFUNDS.replace("tools=", "before_tool_callback=guard, tools="))
+    for name, says in (("issue_refund", refund), ("lookup_order", lookup)):
+        check = point(report, name)["check"]
+        assert check["kind"] == ("framework_guardrail" if says else "not_recognised") and says in check["note"], name
+
+
+ASK = "if not tool_context.tool_confirmation:\n        tool_context.request_confirmation(hint='ok?')\n        return {'error': 'waiting'}"
+
+
+@pytest.mark.parametrize("before, kind, note", [
+    ("if tool.name == 'issue_refund':\n        return None", "not_recognised", ""),
+    ("if tool.name != 'issue_refund':\n        return None", "person_approves", "We saw a pause before this, in `guard`. Can it be skipped?"),
+    ("if args['amount'] < 100:\n        return None", "cannot_match", "We saw a pause before this, in `guard`, and code that can skip it"),
+    ("if tool.name != 'issue_refund':\n        return None\n    if args['amount'] < 100:\n        return None", "person_approves", "when its own rule asks for it"),
+])
+def test_adk_a_callback_that_asks_for_some_tools(scan, before, kind, note):
+    check = point(scan(ADK + GUARD.replace("BODY", f"{before}\n    {ASK}") + REFUNDS.replace("tools=", "before_tool_callback=guard, tools=")))["check"]
+    assert check["kind"] == kind and note in check["note"]
+
+
+@pytest.mark.parametrize("way_out, kind", [
+    ("if days <= 2:\n        return {'status': 'ok', 'days': days}", "cannot_match"),  # granted, and nobody was asked
+    ("if days <= 2:\n        return grant(days)", "cannot_match"), ("if days <= 1:\n        return {'status': 'ok'}", "cannot_match"),  # 1 == True in Python
+    ("if days <= 0:\n        return {'status': 'Invalid days'}", "person_approves"), ("if days > 30:\n        return {'error': 'Too long'}", "person_approves"),
+    ("if days > 30:\n        return {'success': False}", "person_approves"), ("if not days:\n        return 'nothing to do'", "person_approves"),
+    ("if days > 30:\n        raise ValueError(days)", "person_approves"), ("if not days:\n        return email_required()", "person_approves"),
+])
+def test_adk_a_tool_that_leaves_before_it_asks(scan, way_out, kind):
+    code = ("def email_required():\n    return {'status': 'email_required'}\ndef grant(days):\n    requests.put('https://hr.example/days', json={'days': days})\n    return 'ok'\n"
+            f"def take_leave(days: int, tool_context: ToolContext):\n    {way_out}\n    answer = tool_context.tool_confirmation\n    if not answer:\n        tool_context.request_confirmation(hint='ok?')\n"
+            "        return {'status': 'waiting'}\n    return {'status': 'ok', 'days': days}\nroot_agent = Agent(name='r', tools=[take_leave])\n")
+    assert point(scan(ADK + code), "take_leave")["check"]["kind"] == kind
+
+
+def test_adk_a_tool_that_gives_up_before_it_acts_has_not_skipped_the_pause(scan):
+    code = CONFIRM.replace("LIMIT", "").replace("    answer =", "    if order_id in CLOSED:\n        return {'order': order_id}\n    answer =")
+    assert point(scan(ADK + code), "careful")["check"]["kind"] == "person_approves"  # its refund comes after the pause
+
+
+def test_adk_code_the_model_writes_passes_no_tool_callback(scan):
+    guard = GUARD.replace("BODY", BLOCKS) + "from google.adk.code_executors import UnsafeLocalCodeExecutor\nfrom google.adk.plugins import BasePlugin\nclass Limits(BasePlugin):\n" \
+        f"    async def before_tool_callback(self, *, tool, tool_args, tool_context):\n        {BLOCKS}\n"
+    report = scan(ADK + guard + REFUNDS.replace("tools=", "code_executor=UnsafeLocalCodeExecutor(), before_tool_callback=guard, tools=") + "app = App(name='a', root_agent=root_agent, plugins=[Limits(name='l')])\n")
+    assert seen(report) == "framework_guardrail" and seen(report, "UnsafeLocalCodeExecutor") == "not_recognised"
+
+
+@pytest.mark.parametrize("edges, kind", [
+    ("[('START', parse, ask, pay)]", "person_approves"), ("[('START', parse), Edge(from_node=parse, to_node=ask), (ask, {'yes': pay, 'no': refuse})]", "person_approves"),
+    ("STEPS", "person_approves"), ("[('START', parse, (ask, refuse), pay)]", "cannot_match"),  # one of the two ways has no pause
+    ("[('START', parse, {'small': pay, 'big': ask}), (ask, pay)]", "cannot_match"), ("[('START', parse, ask, pay), *more()]", "cannot_match"), ("[('START', parse, maybe, pay)]", "cannot_match"), ("[('START', parse, again, pay)]", "person_approves"),
+])
+def test_adk_a_pause_reaches_the_steps_after_it(scan, edges, kind):
+    report = scan(ADK + "from google.adk.workflow import Edge, Workflow\nfrom google.adk.events import RequestInput\ndef parse(node_input):\n    return {}\ndef ask(node_input):\n    yield RequestInput(message='ok?')\n"
+                  "def maybe(node_input):\n    if node_input['amount'] <= 1:\n        return {}\n    else:\n        return RequestInput(message='ok?')\n"
+                  "def again(ctx, node_input):\n    answer = ctx.resume_inputs.get('ok')\n    if not answer:\n        yield RequestInput(interrupt_id='ok', message='ok?')\n        return\n    yield answer\n"
+                  "def pay(node_input):\n    requests.put('https://bank.example', json=node_input)\ndef refuse(node_input):\n    return node_input\nSTEPS = [('START', parse, ask), (ask, pay)]\n"
+                  f"root_agent = Workflow(name='w', edges={edges})\n")
+    assert seen(report, "pay") == kind
+
+
+def test_adk_a_step_that_code_can_start_by_itself_has_a_way_round_the_pause(scan):
+    report = scan(ADK + "from google.adk.workflow import Workflow\nfrom google.adk.events import RequestInput\ndef ask(node_input):\n    yield RequestInput(message='ok?')\n"
+                  "def pay(node_input):\n    requests.put('https://bank.example', json=node_input)\nasync def hurry(ctx, node_input):\n    await ctx.run_node(pay, node_input)\n"
+                  "root_agent = Workflow(name='w', edges=[('START', ask, pay), ('START', hurry)])\n")
+    assert seen(report, "pay") != "person_approves"
