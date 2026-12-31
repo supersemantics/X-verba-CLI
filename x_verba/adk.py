@@ -12,7 +12,7 @@ import ast
 from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 from .decision_scan import (
-    ADK, ANY_SQL, OUTSIDE, READ_VERBS, RUNS_CODE, WRITES, Action, Check, Function, Module, dotted_name, keyword, own_nodes, root_name, text_of,
+    ADK, ANY_SQL, OUTSIDE, PAUSE, PAUSE_SOME, READ_VERBS, RUNS_CODE, WRITES, Action, Check, Function, Module, dotted_name, keyword, own_nodes, root_name, text_of,
     verb_effect, words,
 )
 
@@ -273,7 +273,7 @@ def _ready_made(scan: "DecisionScan", module: Module, node: ast.AST, name: str) 
         tools = _by_filter(scan, module, call, "a Google service runs it") if call and given is GOOGLE else []
         tools = tools or [scan._outside(name, given, module, line, ADK)]
         if name == "ExecuteBashTool" and not tools[0].checks:
-            tools[0].checks.append(Check("framework", "approval", "ExecuteBashTool", f"{module.path}:{line}", note="ADK asks a person to approve each command"))
+            tools[0].checks.append(Check("framework", "approval", "ExecuteBashTool", f"{module.path}:{line}", note=PAUSE))
     for tool in tools:
         if call and not tool.checks:
             scan._approval(tool, keyword(call, "require_confirmation"), None, module)
@@ -485,7 +485,7 @@ def settle(scan: "DecisionScan") -> None:
             if asked:
                 line, always = asked
                 action.checks.append(Check("framework", "approval", "request_confirmation", f"{action.function.module.path}:{line}", complete=always,
-                                           note="A person confirms it first" if always else "A person confirms it only in some cases"))
+                                           note=PAUSE if always else PAUSE_SOME))
 
 
 # ---- checks ------------------------------------------------------------------------------------
@@ -566,8 +566,9 @@ def _callback_checks(scan: "DecisionScan", module: Module, node: ast.AST) -> lis
     names = _names_checked(scan, function)
     where = f"{function.module.path}:{function.node.lineno}"
     if asked:
-        note = f"`{function.name}` asks a person to confirm it" + ("" if asked[1] else ", in some cases")
-        return [(Check("framework", "approval", "request_confirmation", where, complete=True, note=note), names)]
+        note = f"We saw a pause before this, in `{function.name}`" + (". Can it be skipped?" if asked[1] else ", when its own rule asks for it. Does the rule cover every case?"
+                                                                  if names else ", and code that can skip it. Do you know when it does?")
+        return [(Check("framework", "approval", "request_confirmation", where, complete=asked[1] or bool(names), note=note), names)]
     note = f"`{function.name}` runs before " + ("it, and can stop it" if names else "every tool, and can stop it. We can't tell what it checks")
     return [(Check("own", "hook", "before_tool_callback", where, note=note), names)]
 

@@ -483,19 +483,22 @@ createReactAgent({ llm, tools: TOOLS });""")
     ('if (!approved) return "cancelled";', "person_approves"),
     ('if (approved !== "yes") return "cancelled";', "person_approves"),
     ("", "cannot_match"),
+    ('if (!approved) return "cancelled"; /* FIRST */ const subtask = tasks.find((t) => t.id === id); if (!subtask) return "not found";', "person_approves"),
+    ('if (!approved) return "cancelled"; /* FIRST */ if (settings.autoAssign) return assignNow(id, to);', "cannot_match"),
 ])
 def test_a_tool_that_waits_for_a_yes(scan, listens, kind):
     """What the tool does after the yes doesn't have to look like a change."""
     report = scan("""import { interrupt } from "@langchain/langgraph";
 import { tool } from "@langchain/core/tools";
 const assign = tool(async ({ id, to }) => {
+  %s
   const approved = interrupt({ question: `Give ${id} to ${to}?` });
   %s
   const task = tasks.find((t) => t.id === id);
   task.owner = to;
   return `${id} is now with ${to}`;
 }, { name: "assign_task", schema: z.object({ id: z.string(), to: z.string() }) });
-export const tools = [assign];""" % listens)
+export const tools = [assign];""" % tuple(reversed((listens + "/* FIRST */").split("/* FIRST */")[:2])))
     assert point(report, "assign_task")["check"]["kind"] == kind
 
 
@@ -537,8 +540,8 @@ const remove = tool(async ({ id }) => db.records.delete({ where: { id } }), { na
 export const app = makeAgent({ llm, tools: [remove], middleware: [humanInTheLoopMiddleware({ interruptOn: { delete_record: %s } })] });"""
     passes_on = ", ...(middleware ? { middleware } : {})"
     check = lambda *parts: point(scan(code % parts), "delete_record")["check"]
-    assert check(passes_on, "true") == {"kind": "person_approves", "note": "A person approves each one"}
-    assert check(passes_on, "{ when: () => isLarge() }")["note"] == "A person approves when your rule asks for it"
+    assert check(passes_on, "true") == {"kind": "person_approves", "note": "We saw a pause before this. Can it be skipped?"}
+    assert check(passes_on, "{ when: () => isLarge() }")["note"].startswith("We saw a pause before this, when your own rule asks for it")
     assert check("", "true")["kind"] != "person_approves"  # the helper drops the middleware
 
 
@@ -554,3 +557,27 @@ def test_code_nested_far_too_deep_is_named_and_the_rest_is_still_read(scan):
     report = scan(a_tool("await fetch(path, { method: 'POST' });"), {"deep.ts": "import { tool } from '@langchain/core/tools';\nconst s = " + " + ".join(["'a'"] * 20000) + ";"})
     assert point(report, "do_it")
     assert any("deep.ts" in n and "nested too deeply" in n for n in report["notes"])
+
+
+def test_a_sign_in_that_only_some_people_see_is_not_an_approval(scan):
+    code = """import { StateGraph, START, interrupt } from "@langchain/langgraph";
+const signIn = async (state) => {
+  const login = await findLogin(state.user);
+  %s
+  interrupt({ question: "Please sign in" });
+  return {};
+};
+const post = async (state) => mailer.sendMail({ to: state.to });
+new StateGraph(S).addNode("sign_in", signIn).addNode("post", post).addEdge(START, "sign_in").addEdge("sign_in", "post").compile();"""
+    assert point(scan(code % "if (!login) return {};"), "post")["check"]["kind"] == "cannot_match"
+    assert point(scan(code % "if (!state.to) return {};"), "post")["check"]["kind"] == "person_approves"
+
+
+def test_a_tool_made_by_a_function_in_another_file(scan):
+    report = scan("""import { createAgent, humanInTheLoopMiddleware } from "langchain";
+import { createSaveTool, SAVE } from "./save.js";
+export const build = ({ model, db }) => createAgent({ model, tools: [createSaveTool(db)], middleware: [humanInTheLoopMiddleware({ interruptOn: { [SAVE]: { allowedDecisions: ["approve", "reject"] } } })] });""",
+                  {"save.ts": """import { tool } from "langchain";
+export const SAVE = "save_application";
+export function createSaveTool(db) { return tool((app) => db.applications.create({ data: app }), { name: SAVE, schema: Application }); }"""})
+    assert point(report, "save_application")["check"] == {"kind": "person_approves", "note": "We saw a pause before this. Can it be skipped?"}
