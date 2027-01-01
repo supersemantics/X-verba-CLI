@@ -547,7 +547,7 @@ def test_the_same_graph_started_with_and_without_the_pause_says_so(scan):
     code = TOOLS_GRAPH + "graph.add_edge('assistant', 'tools')\napp = graph.compile(interrupt_before=['tools'])\nquick = graph.compile()\n"
     report = scan(code)
     assert point(report, "create_order")["check"]["kind"] == "cannot_match" and "not in all" in point(report, "create_order")["check"]["note"]
-    assert "code that can skip it" in report["overview"]["headline"] and report["overview"]["question"] == "Do you know when nobody is asked?"
+    assert "it may not cover every case" in report["overview"]["headline"] and report["overview"]["question"] == "Do you know when nobody is asked?"
 
 
 def test_two_agents_one_with_approval_says_so(scan):

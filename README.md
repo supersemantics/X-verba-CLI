@@ -63,7 +63,7 @@ You don't need VSL to run a scan. Adding checks is a separate step: each link in
 | OpenAI Agents SDK | Python | [Python](https://github.com/supersemantics/vsl-openai-agents) |
 | CrewAI | Python | [Python](https://github.com/supersemantics/vsl-crewai) |
 | Google ADK | Python | [Python](https://github.com/supersemantics/vsl-google-adk) |
-| Microsoft Agent Framework | Not yet | [Python](https://github.com/supersemantics/VSL-Microsoft-agent-framework), [.NET](https://github.com/supersemantics/VSL-Microsoft-agent-framework.NET) |
+| Microsoft Agent Framework | Python | [Python](https://github.com/supersemantics/VSL-Microsoft-agent-framework), [.NET](https://github.com/supersemantics/VSL-Microsoft-agent-framework.NET) |
 | Microsoft Agent Governance Toolkit | Not yet | [Python](https://github.com/supersemantics/VSL-agent-governance-toolkit) |
 | AWS Strands | Not yet | [Python](https://github.com/supersemantics/vsl-strands), [TypeScript](https://github.com/supersemantics/vsl-strandsjs) |
 | AWS Bedrock AgentCore | Not yet | [Python](https://github.com/supersemantics/vsl-agentcore), [TypeScript](https://github.com/supersemantics/vsl-agentcorejs) |
@@ -86,7 +86,7 @@ The report names the kind of check. It doesn't grade it.
 
 - **It can miss things.** It says "at least" because an action built in an unusual way may not show up.
 - **It often misses home-made approval steps.** That's why it asks "What stops this if the AI is wrong?" and never says a check is missing.
-- **It reads Python, and TypeScript or JavaScript that uses LangGraph or LangChain.** Notebooks and other languages are counted in the report, not read. Google ADK agents written in YAML are mentioned in a note.
+- **It reads Python, and TypeScript or JavaScript that uses LangGraph or LangChain.** Notebooks and other languages are counted in the report, not read. Agents written in YAML (Google ADK, Microsoft Agent Framework) are mentioned in a note.
 - **It can get a kind wrong.** Every line links to a place in the code, so look before you act on it.
 - **It reads code. It doesn't watch the agent run,** and it isn't a security scan or proof of compliance.
 

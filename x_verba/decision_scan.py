@@ -45,10 +45,10 @@ OTHER_LANGUAGES = {
 MAYBE_CODE = {"build", "dist", "env"}  # usually generated files or a virtual environment, but a project may keep code there
 
 
-LANGGRAPH, LANGCHAIN, OPENAI, CREWAI, ADK = "LangGraph", "LangChain", "OpenAI Agents SDK", "CrewAI", "Google ADK"
+LANGGRAPH, LANGCHAIN, OPENAI, CREWAI, ADK, MAF = "LangGraph", "LangChain", "OpenAI Agents SDK", "CrewAI", "Google ADK", "Microsoft Agent Framework"
 # Recognised, but this version can't read them yet. Said out loud in the report.
 NOT_YET = {
-    "agent_framework": "Microsoft Agent Framework", "strands": "AWS Strands",
+    "strands": "AWS Strands",
     "bedrock_agentcore": "AWS Bedrock AgentCore", "rclpy": "ROS 2",
     "agent_os": "Microsoft Agent Governance Toolkit", "autogen": "AutoGen", "autogen_agentchat": "AutoGen",
     "autogen_core": "AutoGen", "autogen_ext": "AutoGen",
@@ -106,6 +106,7 @@ class Module:
     language: str = "Python"
     default: str = ""  # TypeScript: what `export default` stands for
     renamed: dict[str, str] = field(default_factory=dict)  # TypeScript: export { a as b }
+    unpacked: dict[Optional[ast.AST], dict[str, tuple[ast.Call, int, int]]] = field(default_factory=dict)  # `refund, order = make_agents()`: the call, which one, of how many
 
 
 @dataclass
@@ -594,6 +595,16 @@ class Repo:
         source = module.imports.get(head)
         return (f"{source}.{rest}" if rest else source) if source else ""
 
+    def everyday(self, module: Module, call: ast.Call) -> bool:
+        """Code whose name sounds like an action and isn't one, such as handing something to the next step of a workflow."""
+        from . import maf
+        return typescript.everyday(self, module, call) or maf.passes_on(module, call) or maf.for_itself(self, module, call)
+
+    def pauses(self, module: Module, call: ast.Call) -> bool:
+        """Whether this call stops the run until a person answers."""
+        from . import maf
+        return self.origin(module, call.func) in PAUSES or maf.asks(module, call)
+
     def library(self, module: Module, node: Optional[ast.AST]) -> str:
         """Like `origin`, but a project's own `agents` folder is never taken for the OpenAI Agents SDK."""
         found = self.origin(module, node)
@@ -612,6 +623,12 @@ class Repo:
             folder.pop()
         return False
 
+    def own_folder(self, module: Module, name: str) -> bool:
+        """Whether `import agent_framework` finds a folder or a file of the project itself."""
+        folder = module.dotted.split(".")[:-1]
+        places = {".".join([*folder[:n], name]) for n in range(len(folder) + 1)}
+        return any(place in self.by_dotted or any(dotted.startswith(place + ".") for dotted in self.by_dotted) for place in places)
+
     def assigned(self, module: Module, at: Optional[ast.AST], name: str) -> tuple[Optional[ast.expr], Module]:
         """The value last given to `name`, looking outwards from `at` and then across imports."""
         scope = self.scope(module, at) if at is not None else None
@@ -619,6 +636,8 @@ class Repo:
             value = module.assigns.get(scope, {}).get(name)
             if value is not None:
                 return value, module
+            if module.unpacked and name in module.unpacked.get(scope, {}):
+                return self._one_of(module, *module.unpacked[scope][name])
             if scope is None:
                 break
             scope = self.scope(module, scope)
@@ -639,6 +658,14 @@ class Repo:
             other = self.find_module(home, module)
             if other is not None and other is not module:
                 return self.assigned(other, None, original)
+        return None, module
+
+    def _one_of(self, module: Module, call: ast.Call, place: int, many: int) -> tuple[Optional[ast.expr], Module]:
+        """What `refund` stands for in `refund, order = make_agents()`."""
+        helper = self.function(module, call.func, call)
+        for node in own_nodes(helper.node) if helper is not None else []:
+            if isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple) and len(node.value.elts) == many:
+                return node.value.elts[place], helper.module
         return None, module
 
     def value(self, module: Module, node: Optional[ast.AST], hops: int = 6) -> tuple[Optional[ast.AST], Module]:
@@ -1124,7 +1151,7 @@ class Effects:
                 continue
             name, owner = node.func.attr, set(words(owner_name(node)))
             parts = words(name)
-            if not parts or name[:1].isupper() or typescript.everyday(self.repo, module, node):
+            if not parts or name[:1].isupper() or self.repo.everyday(module, node):
                 continue
             if owner & {"session", "db"} and name in {"add", "add_all", "merge", "flush"}:
                 return name
@@ -1244,27 +1271,37 @@ class DecisionScan:
         self.checkpointed = False
         self._loads: set[str] = set()
         self._making: set[int] = set()  # functions whose tools are being looked up now
-        self.adk_agents: dict[int, dict[str, Any]] = {}  # by the call that makes the agent
-        self.adk_handovers: list[tuple[Action, Module, Any]] = []
+        self.made_agents: dict[int, dict[str, Any]] = {}  # Google ADK and Microsoft Agent Framework: by the call that makes the agent
+        self.made_handovers: list[tuple[Action, Module, Any]] = []
+        self.calls_to: Optional[dict[str, list[tuple[Module, ast.Call]]]] = None  # every call in the project, by the last part of its name
+        self.ways_in: list[list[Any]] = []  # each time a plain function is given to an agent: its tool, and the pause that its wrapper adds
+        self.known_pauses: set[str] = set()  # pauses in a workflow that we followed from start to end, so we know what they cover
+        self._maf_graphs: list[Any] = []
+        self._maf_runs: Optional[dict[int, list[tuple[Module, ast.Call]]]] = None
+        self._maf_placed: set[int] = set()  # the VSL middlewares we saw given to an agent of Microsoft Agent Framework
         self.adk_callbacks: set[int] = set()
+        self.adk_wraps: dict[int, list[Check]] = {}  # the pause on a `FunctionTool(...)`, for tools we don't see any agent use
         self.adk_runners: set[int] = set()  # code executors: they run the model's code without calling a tool
         self._confirms = True  # whether anything here asks a person to confirm: most projects don't, and looking is slow
 
     # ---- reading ---------------------------------------------------------------------------
 
     def run(self) -> dict[str, Any]:
-        from . import adk
+        from . import adk, maf
         self._find_frameworks()
-        reads_adk = [lambda m: adk.find_agents(self, m), lambda m: adk.read_agents(self, m)] if ADK in self.frameworks else []
-        for look in (self._find_tools, *reads_adk, self._find_agents, self._find_constructs, self._find_ai_calls, self._find_graphs, self._find_tool_gates,
+        kinds = [kind for kind, name in ((adk, ADK), (maf, MAF)) if name in self.frameworks]
+        for module in self.repo.modules if maf in kinds else []:
+            maf.prepare(module)
+        reads = [lambda m, look=look: look(self, m) for look in [*(k.find_agents for k in kinds), *(k.read_agents for k in kinds)]]
+        for look in (self._find_tools, *reads, self._find_agents, self._find_constructs, self._find_ai_calls, self._find_graphs, self._find_tool_gates,
                      self._find_guardrails):
             for module in self.repo.modules:
                 try:
                     look(module)
                 except RecursionError:  # one very deep expression must not cost the reader the whole report
                     self.repo.unreadable.setdefault(module.path, "nested too deeply, so only part of it was read")
-        if reads_adk:
-            adk.settle(self)
+        for kind in kinds:
+            kind.settle(self)
         for action in self.actions:
             self._settle_routes(action)
             self._own_checks(action)
@@ -1295,6 +1332,8 @@ class DecisionScan:
                     found.add(CREWAI)
                 elif source == "google.adk" or source.startswith("google.adk."):
                     found.add(ADK)
+                elif re.match(r"agent_framework(_\w+)?$", head) and not self.repo.own_folder(module, head):
+                    found.add(MAF)
                 elif self._from_openai_agents(module, source):
                     found.add(OPENAI)
                 for prefix, name in NOT_YET.items():
@@ -1302,9 +1341,9 @@ class DecisionScan:
                         later.add(name)
         if LANGGRAPH in found:
             found.discard(LANGCHAIN)  # LangGraph agents use LangChain's tools and models
-        self.frameworks = [f for f in (LANGGRAPH, LANGCHAIN, OPENAI, CREWAI, ADK) if f in found]
+        self.frameworks = [f for f in (LANGGRAPH, LANGCHAIN, OPENAI, CREWAI, ADK, MAF) if f in found]
         self.not_yet = sorted(later | self.repo.named_only)
-        builds = {m.language for m in self.repo.modules if any(re.match(r"(langgraph|langchain\w*|crewai|google\.adk|agents)\b", s) for s in m.sources)}
+        builds = {m.language for m in self.repo.modules if any(re.match(r"(langgraph|langchain\w*|crewai|google\.adk|agent_framework\w*|agents)\b", s) for s in m.sources)}
         self.languages = sorted(builds or {m.language for m in self.repo.modules})
 
     def _from_openai_agents(self, module: Module, source: str) -> bool:
@@ -1320,10 +1359,12 @@ class DecisionScan:
             return LANGGRAPH if LANGGRAPH in self.frameworks else LANGCHAIN
         if origin.startswith("google.adk."):
             return ADK
+        if re.match(r"agent_framework(_\w+)?\.", origin):
+            return MAF
         return OPENAI if origin.startswith("agents.") else ""
 
     def _find_tools(self, module: Module) -> None:
-        from . import adk
+        from . import adk, maf
         for function in module.defs:
             for decorator in function.node.decorator_list:
                 call = decorator if isinstance(decorator, ast.Call) else None
@@ -1333,15 +1374,17 @@ class DecisionScan:
                 if not framework and self.frameworks:  # the project's own `@shop_tool`, or an MCP server's `@mcp.tool`
                     last = "tool" if words(origin or dotted_name(call.func if call else decorator))[-1:] == ["tool"] else ""
                     framework = self._main()
-                if not framework or last not in {"tool", "function_tool", "FunctionTool"}:
+                if not framework or last not in {"tool", "function_tool", "FunctionTool"} | ({"ai_function"} if framework == MAF else set()):
                     continue
                 name = function.name
                 if call:
-                    given = keyword(call, "name_override") or (call.args[0] if call.args else None)
+                    given = keyword(call, "name_override", *(["name"] if framework == MAF else [])) or (call.args[0] if call.args else None)
                     name = self.repo.string(module, given) or name
                 action = self._add_tool(name, module, function.node.lineno, framework, function)
                 if call:
                     self._approval(action, keyword(call, "needs_approval"), keyword(call, "tool_input_guardrails"), module)
+                    if framework == MAF:
+                        maf.approve(self, action, keyword(call, "approval_mode"), module)
         for node in module.classes.values():
             bases = [self.repo.origin(module, b) or dotted_name(b) for b in node.bases]
             base = next((b for b in bases if b.split(".")[-1] in {"BaseTool", "StructuredTool"}), None)
@@ -1392,7 +1435,7 @@ class DecisionScan:
                 wrapped = keyword(node, "func", "coroutine", "on_invoke_tool") or (node.args[0] if node.args else None)
             if wrapped is None and module.language != "Python" and last == "StructuredTool" and (label := self.repo.string(module, keyword(node, "name"))):
                 self.tools[id(node)] = self._outside(label, ("unsure", "its code runs somewhere else, such as the user's browser", ""), module, node.lineno, self._tool_framework(origin))
-            if wrapped is None or module.parents.get(node) in functions:
+            if wrapped is None or module.parents.get(node) in functions or self._tool_framework(origin) == MAF:  # maf.py reads these
                 continue
             function = self.repo.function(module, wrapped, node)
             if module.language != "Python":
@@ -1421,6 +1464,8 @@ class DecisionScan:
             name = self.repo.string(module, keyword(node, "name", "name_override")) or function.name
             action = self._add_tool(name, module, node.lineno, self._tool_framework(origin), function)
             self._approval(action, keyword(node, "needs_approval", "require_confirmation"), keyword(node, "tool_input_guardrails"), module)
+            if action.framework == ADK:  # the pause belongs to this wrapper: another agent can have the same function without it
+                self.adk_wraps[id(action)], action.checks = action.checks, []
 
     def _class_named(self, module: Module, node: ast.AST, hops: int = 4) -> tuple[Optional[ast.ClassDef], Module]:
         """The project class a name stands for, here or in the file it is imported from."""
@@ -1564,8 +1609,11 @@ class DecisionScan:
             isinstance(n, (ast.JoinedStr, ast.Call)) or text_of(n) is not None for n in ast.walk(v)) for v in returned)
 
     def _only_calculates(self, function: Function) -> bool:
+        from . import maf
         for node in own_nodes(function.node):
             if isinstance(node, ast.Call):
+                if maf.passes_on(function.module, node) or maf.only_data(self.repo, function.module, node):
+                    continue
                 origin = self.repo.origin(function.module, node.func)
                 if isinstance(node.func, ast.Name) and not origin and node.func.id in dir(builtins) and node.func.id not in {"open", "exec", "eval", "input"}:
                     continue
@@ -1896,13 +1944,13 @@ class DecisionScan:
         used = {c.where for a in self.actions for c in a.checks if c.construct == "approval"}
         for module in self.repo.modules:
             for node in module.nodes:
-                if isinstance(node, ast.Call) and self.repo.origin(module, node.func) in PAUSES:
+                if isinstance(node, ast.Call) and self.repo.pauses(module, node):
                     where, inside = f"{module.path}:{node.lineno}", self.repo.scope(module, node)
                     asks = any(a.function is not None and a.function.node is inside and a.type == "tool_call" and asks_a_person(a.name) for a in self.actions)
-                    self.pauses[where] = where in used or asks
+                    self.pauses[where] = where in used or asks or where in self.known_pauses
         loose = next((where for where, known in self.pauses.items() if not known), None)
         for action in self.actions if loose else []:
-            if action.type == "tool_call" and (action.framework in {LANGGRAPH, LANGCHAIN} or (action.framework == ADK and action.node_fn)):
+            if action.type == "tool_call" and (action.framework in {LANGGRAPH, LANGCHAIN} or (action.framework in {ADK, MAF} and action.node_fn)) and not (action.framework == MAF and action.group == "asks_a_person"):
                 action.checks.append(Check("framework", "loose", "interrupt", loose, complete=False,
                                            note=f"The project pauses for a person (`{loose}`), but we couldn't match that to this action"))
 
@@ -1925,7 +1973,7 @@ class DecisionScan:
 
     def _settle_handovers(self) -> None:
         for action in self.actions:
-            if action.type != "handover" or action.framework == ADK:
+            if action.type != "handover" or action.framework in {ADK, MAF}:
                 continue
             _, home = self.repo.assigned(action.module, None, action.target)
             source = action.module.imports.get(action.target, "")
@@ -2098,14 +2146,13 @@ class DecisionScan:
     def _pauses(self, function: Optional[Function]) -> Optional[int]:
         if function is None:
             return None
-        return next((n.lineno for n in own_nodes(function.node) if isinstance(n, ast.Call)
-                     and self.repo.origin(function.module, n.func) in PAUSES), None)
+        return next((n.lineno for n in own_nodes(function.node) if isinstance(n, ast.Call) and self.repo.pauses(function.module, n)), None)
 
     def _listens(self, function: Function, pause: int) -> bool:
         """`if not approved: return` after the pause. The person said yes or no, and the code acts on it. Asking for a city doesn't count."""
         answers: set[str] = set()
         named = lambda part: {n.id for n in ast.walk(part) if isinstance(n, ast.Name)}
-        paused = lambda part: any(isinstance(n, ast.Call) and n.lineno == pause and self.repo.origin(function.module, n.func) in PAUSES for n in ast.walk(part))
+        paused = lambda part: any(isinstance(n, ast.Call) and n.lineno == pause and self.repo.pauses(function.module, n) for n in ast.walk(part))
         nodes = sorted((n for n in own_nodes(function.node) if isinstance(n, (ast.Assign, ast.If, ast.IfExp))), key=lambda n: n.lineno)
         for node in nodes:
             if isinstance(node, ast.Assign):
@@ -2180,7 +2227,7 @@ class DecisionScan:
     def _sometimes(self, function: Function, line: int, leaving: bool, tool: bool) -> bool:
         """Whether the code can get past the pause without asking: the pause sits behind an `if`, or comes after an early way out."""
         def pauses(parts: list[Any]) -> bool:
-            return any(isinstance(n, ast.Call) and n.lineno == line and self.repo.origin(function.module, n.func) in PAUSES for part in parts for n in ast.walk(part))
+            return any(isinstance(n, ast.Call) and n.lineno == line and self.repo.pauses(function.module, n) for part in parts for n in ast.walk(part))
 
         for node in own_nodes(function.node):
             if isinstance(node, (ast.If, ast.IfExp)):
@@ -2251,6 +2298,9 @@ class DecisionScan:
         if ADK in self.frameworks:
             from . import adk
             adk.read_steps(self, module)
+        if MAF in self.frameworks:
+            from . import maf
+            maf.read_workflows(self, module)
         graphs: dict[tuple[Optional[ast.AST], str], dict[str, Any]] = {}
         for node in module.nodes:
             if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
@@ -2555,7 +2605,7 @@ class DecisionScan:
         last = dotted_name(call.func).split(".")[-1] or getattr(call.func, "attr", "")
         if self.repo.origin(module, call.func).startswith(("langchain", "langgraph")) or not last or last[:1].isupper():
             return False
-        if typescript.everyday(self.repo, module, call) or last in BUILDS_THE_GRAPH:
+        if self.repo.everyday(module, call) or last in BUILDS_THE_GRAPH:
             return False
         if last == "execute" and set(words(dotted_name(call.func).rpartition(".")[0])) & {"runner", "executor"}:
             return True
