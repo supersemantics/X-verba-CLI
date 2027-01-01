@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.11.4: reads the new VSL adapter for LangChain in TypeScript
+
+**Before:** a tool protected by `vslToolMiddleware`, from the new `@supersemantics/vsl-langchain`, showed "We didn't recognise one". The first check suggested for a LangChain agent in TypeScript used the LangGraph adapter.
+
+**After:**
+
+- **`vslToolMiddleware` shows as a VSL gate,** with the name of your rule.
+- **"Add your first check" uses the new adapter** for agents made with `createAgent`, and the report links its setup guide.
+
+A VSL gate given to a LangChain agent now only counts for what it covers, in Python and TypeScript:
+
+- **A gate that no agent uses doesn't count.** Before, writing `VSLToolMiddleware(...)` in Python was enough.
+- **A gate counts for the agents it was given to,** and not for another agent that has the same tool.
+- **A gate with a way round it is "Can't tell",** the same as a pause. Before, it still counted in the headline. For example, a setting can switch it off (`middleware=[gate] if CHECKS else []`), or only one of two agents has it.
+- **Deep Agents: a gate on the main agent doesn't cover its helpers.** The built-in helper has the same tools but not the same middleware, so a refused action can still go through it. The report now points this out. In Python, "Add your first check" gives the helper the gate too.
+- **A gate can name its tool with `issue_refund.name`,** or `[issueRefund.name]` in TypeScript.
+
+The report also links the LangChain guide when the first check for a LangGraph project uses the LangChain adapter.
+
+The report format is unchanged.
+
 ## 0.11.3: a pause or check only counts for what it covers
 
 **Before:** a check could be shown in front of an action it doesn't cover, and a real pause in a Google ADK workflow could be missed.

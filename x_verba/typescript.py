@@ -42,6 +42,7 @@ LIBRARIES = ("langchain", "langgraph", "deepagents", "vsl_")
 TYPES = {"interrupt": "langgraph.types", "Command": "langgraph.types", "Send": "langgraph.types", "NodeInterrupt": "langgraph.errors"}  # where Python keeps these
 CALLED = {  # names that aren't just camelCase for snake_case
     "tool": "StructuredTool", "DynamicTool": "Tool", "DynamicStructuredTool": "StructuredTool", "humanInTheLoopMiddleware": "HumanInTheLoopMiddleware",
+    "vslToolMiddleware": "VSLToolMiddleware",
     "createOpenAIToolsAgent": "create_openai_tools_agent", "createOpenAIFunctionsAgent": "create_openai_tools_agent",
     "createStructuredChatAgent": "create_tool_calling_agent", "Tool": "BaseTool",
 }
@@ -50,6 +51,7 @@ METHODS = {
     "bindTools": "bind_tools", "withStructuredOutput": "with_structured_output", "withConfig": "with_config", "withRetry": "with_retry",
     "withFallbacks": "with_fallbacks", "getTools": "get_tools", "compilePreNode": "compile_pre_node", "compileInvariant": "compile_invariant",
     "gateTools": "gate_tools", "asTool": "as_tool", "startsWith": "startswith", "endsWith": "endswith", "generateContent": "generate_content", "generateContentStream": "generate_content_stream", "_call": "_run",
+    "vslToolMiddleware": "VSLToolMiddleware",
 }
 CHAINED = {"add_node", "add_edge", "add_conditional_edges", "set_entry_point", "add_sequence"}
 GLOBALS = {  # part of the language, so calling them changes nothing outside
@@ -772,7 +774,7 @@ class Reader:
                     label = None
                 else:
                     args.append(self.inline(part, func))
-            elif part.type == "object" and place == len(parts) - 1 and last not in CHAINED:
+            elif part.type == "object" and place == len(parts) - 1 and last not in CHAINED and not (last == "VSLToolMiddleware" and place == 0):  # that one is its table of tools
                 made = self.object(part)
                 for key, value in zip(made.keys, made.values):
                     if key is not None and not (isinstance(key, ast.Constant) and isinstance(key.value, str)):

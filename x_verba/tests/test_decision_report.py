@@ -383,7 +383,7 @@ def test_steps_added_in_a_loop_are_read(scan):
 def test_a_gate_that_is_only_sometimes_there_says_so(scan):
     body = "if VSL:\n        graph.add_node(name, gated_node(check, step(name)))\n    else:\n        graph.add_node(name, step(name))"
     check = point(scan(LOOP.replace("BODY", body)))["check"]
-    assert check["kind"] == "vsl_gate" and "not in all" in check["note"]
+    assert check["kind"] == "cannot_match" and "not in all" in check["note"]
 
 
 def test_a_step_that_runs_any_tool_is_not_guessed_at(scan):

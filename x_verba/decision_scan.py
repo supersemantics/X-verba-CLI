@@ -337,6 +337,7 @@ class Repo:
         self.named_only: set[str] = set()  # frameworks named in TypeScript files we don't read
         self.yaml_agents: list[str] = []  # Google ADK also lets you write a whole agent in YAML
         self.methods: dict[str, list[Function]] = {}
+        self.tools: dict[int, Action] = {}  # filled in by the scan
         self._walk(include_tests)
         self.by_dotted = {m.dotted: m for m in self.modules if m.language == "Python"}
         self.scripts = {m.dotted: m for m in self.modules if m.language != "Python"}
@@ -655,6 +656,11 @@ class Repo:
         if isinstance(value, ast.JoinedStr):
             parts = [self.string(module, v.value if isinstance(v, ast.FormattedValue) else v) for v in value.values]
             return "".join(p for p in parts if p) if all(p is not None for p in parts) else None
+        if isinstance(value, ast.Attribute) and value.attr == "name" and self.tools:  # {[issueRefund.name]: check}, {issue_refund.name: check}
+            tool = self.tools.get(id(self.value(module, value.value)[0]))
+            if tool is None and (function := self.function(module, value.value)) is not None:
+                tool = self.tools.get(id(function.node))
+            return tool.name if tool is not None else None
         return text_of(value)
 
     def _rounds(self, module: Module, loop: ast.For) -> list[dict[str, ast.expr]]:
@@ -1203,6 +1209,7 @@ RUNS = {"invoke", "ainvoke", "stream", "astream", "stream_events", "astream_even
 PAUSE = "We saw a pause before this. Can it be skipped?"
 PAUSE_RULE = "We saw a pause before this, when your own rule asks for it. Does the rule cover every case?"
 PAUSE_SETTING = "We saw a pause before this, and a setting that can switch it off. Is it on?"
+GATE_SETTING = "We saw a VSL gate before this, and a setting that can switch it off. Is it on?"
 PAUSE_SOME = "We saw a pause before this, and code that can skip it. Do you know when it does?"
 # A step that calls one of these waits for a person: LangGraph's `interrupt(...)` and `raise NodeInterrupt(...)`, and `yield RequestInput(...)` in a Google ADK workflow.
 PAUSES = {"langgraph.types.interrupt", "langgraph.errors.NodeInterrupt", "google.adk.events.RequestInput", "google.adk.events.request_input.RequestInput"}
@@ -1222,6 +1229,9 @@ class DecisionScan:
         self.effects = Effects(self.repo)
         self.actions: list[Action] = []
         self.tools: dict[int, Action] = {}  # by function or class node
+        self.repo.tools = self.tools
+        self.builders: list[tuple[Module, ast.AST]] = []  # each agent made with LangChain, and each helper agent, with its settings
+        self._placed: Optional[set[int]] = None  # the VSL middlewares we saw given to an agent
         self.classes: dict[str, Action] = {}  # the project's tool classes, by class name
         self.constructs: list[dict[str, Any]] = []
         self.notes: list[str] = []
@@ -1774,6 +1784,8 @@ class DecisionScan:
             elif made := self._own_builder(module, node):
                 helper, inside, passed = made
                 tools = self._built_agent(module, node, passed, self.repo.library(helper.module, inside.func))
+                for tool in {id(t): t for t in tools}.values():
+                    tool.routes[-1]["agents"].append((helper.module, inside))
                 self._interrupts(helper.module, inside, tools, whole_node={"tools"})
                 self._human_middleware(helper.module, inside, tools)
             elif method == "bind_tools" and node.args:
@@ -1814,7 +1826,7 @@ class DecisionScan:
                 tools = [*tools, hosted]
         for tool in tools:
             tool.host = last
-        self._route(tools, module, node)
+        self._route(tools, module, node, agent=(module, given))
         self._interrupts(module, given, tools, whole_node={"tools"})
         self._human_middleware(module, given, tools)
         if last == "create_deep_agent":
@@ -1838,9 +1850,11 @@ class DecisionScan:
                 return helper, call, ast.copy_location(passed, node)
         return None
 
-    def _route(self, tools: list[Action], module: Module, call: ast.AST, checks: Optional[list[Check]] = None) -> None:
+    def _route(self, tools: list[Action], module: Module, call: ast.AST, checks: Optional[list[Check]] = None, agent: Optional[tuple[Module, ast.AST]] = None) -> None:
+        if agent is not None:
+            self.builders.append(agent)
         for tool in {id(t): t for t in tools}.values():
-            tool.routes.append({"module": module, "call": call, "checks": list(checks or [])})
+            tool.routes.append({"module": module, "call": call, "checks": list(checks or []), "agents": [agent] if agent is not None else [], "helpers": []})
 
     @staticmethod
     def _settle_routes(action: Action) -> None:
@@ -2059,17 +2073,27 @@ class DecisionScan:
         asks, always = self.settings.given(module, call, "interrupt_on", "interruptOn")
         if asks:
             self._ask_before(tools, self._asked_for(module, asks, always, call.lineno, tools, frozenset(DEEP_TOOLS)), always, "interrupt_on")
+        share: list[tuple[str, Module, Optional[ast.AST]]] = []  # the helpers that get the main agent's tools, but not its middleware
+        own_general = False
         for item, home in self.repo.items(module, keyword(call, "subagents")):
             item, home = self.repo.value(home, item)
             parts = {text_of(k): v for k, v in zip(item.keys, item.values)} if isinstance(item, ast.Dict) else {}
             theirs = self._listed(home, parts.get("tools"), LANGCHAIN, True) if "tools" in parts else []
-            self._route(theirs, home, item)
+            self._route(theirs, home, item, agent=(home, item) if parts else None)
+            for tool in theirs:
+                tool.host = tool.host or "create_deep_agent"
+            named = self.repo.string(home, parts.get("name")) or ("general-purpose" if any(dotted_name(v).split(".")[-1] == "GENERAL_PURPOSE_SUBAGENT" for v in parts.values()) else "")
+            if parts and "tools" not in parts:
+                share.append((named, home, item))
+            own_general = own_general or named == "general-purpose"  # it takes the place of the built-in one
             own = parts.get("interrupt_on") or parts.get("interruptOn")
             if theirs and own is not None:
                 self._ask_before(theirs, self._asked_for(home, [(own, home)], True, item.lineno, theirs, frozenset(DEEP_TOOLS)), True, "interrupt_on")
             elif theirs and asks:
                 known = frozenset(DEEP_TOOLS | {t.name for t in tools})
                 self._ask_before(theirs, self._asked_for(module, asks, always, call.lineno, theirs, known), always, "interrupt_on")
+        for tool in {id(t): t for t in tools}.values():
+            tool.routes[-1]["helpers"] = share if own_general else [("", module, None), *share]
 
     def _pauses(self, function: Optional[Function]) -> Optional[int]:
         if function is None:
@@ -2708,7 +2732,61 @@ class DecisionScan:
                 self.constructs.append({"construct": check.construct, "name": check.name, "does": texts[0] if texts else "",
                                         "location": check.where, "used": True, "terminal": check.terminal})
 
+    def _is_gate_middleware(self, module: Module, node: Optional[ast.AST]) -> bool:
+        return isinstance(node, ast.Call) and self._is_vsl(module, node.func) and dotted_name(node.func).split(".")[-1] == "VSLToolMiddleware"
+
+    def _middleware_gates(self, module: Module, agent: ast.AST) -> Callable[[str], tuple[list[Check], bool]]:
+        """The VSL middleware an agent was given. For a tool's name, it answers with the gates in front of it, and whether they are there every time."""
+        from .settings import Found, either
+        if isinstance(agent, ast.Dict):  # a helper of a deep agent
+            own = next((v for k, v in zip(agent.keys, agent.values) if text_of(k) == "middleware"), None)
+            given, always = ([(own, module)], True) if own is not None else ([], False)
+        else:
+            given, always = self.settings.given(module, agent, "middleware")
+
+        def read(item: ast.AST, home: Module) -> Found:
+            if not self._is_gate_middleware(home, item):
+                return Found()  # something else runs here
+            self._placed = (self._placed or set()) | {id(item)}
+            table = self.settings.table(home, item.args[0] if item.args else keyword(item, "gates", "tool_gates"))
+            named = lambda rows: {key: (item, rows[name]) for name in rows for key in (name, (name, id(item)))}  # noqa: E731
+            return Found(named(table.sure), named(table.maybe), table.unread)
+
+        found = either([self.settings.held(home, node, read) for node, home in given])
+
+        def gates(name: str) -> tuple[list[Check], bool]:
+            sure = always and name in found.sure
+            keys = sorted((k for k in found.maybe if isinstance(k, tuple) and k[0] == name), key=lambda k: (found.maybe[k][0].lineno, found.maybe[k][0].col_offset))
+            certain = [k for k in keys if k in found.sure]
+            made = [check for key in (certain if sure and certain else keys) for value, home in found.maybe[key][1] for check in self._gate(home, value, found.maybe[key][0])]
+            rules = list(dict.fromkeys(c.name for c in made if c.name))
+            if sure and not certain and len(rules) > 1:  # one of them runs, never both
+                made = [replace(made[0], name="` or `".join(rules))]
+            return made, sure
+        return gates
+
+    def _gates_in_agents(self) -> None:
+        """Put each VSL middleware in front of the tools of the agents it was given to, and of no others."""
+        self._placed = set()
+        if not any(source.startswith("vsl_") for module in self.repo.modules for source in module.imports.values()):
+            return
+        read = {id(agent): self._middleware_gates(module, agent) for module, agent in self.builders}
+        look = lambda module, agent: read.get(id(agent)) or read.setdefault(id(agent), self._middleware_gates(module, agent))  # noqa: E731
+        for action in [a for a in self.actions if a.type == "tool_call"] if self._placed else []:
+            for route in action.routes:
+                seen = [look(module, agent)(action.name) for module, agent in route.get("agents", [])]
+                checks, sure = next((s for s in seen if s[0] and s[1]), None) or next((s for s in seen if s[0]), ([], False))
+                note = "" if sure else GATE_SETTING
+                for name, home, helper in route.get("helpers", []) if checks and sure else []:
+                    if helper is None or not look(home, helper)(action.name)[1]:
+                        who = f"Its helper agent `{name}`" if name else "Its built-in helper agent"
+                        note = f"There is a VSL gate on the main agent. {who} has the same tools, and we saw no gate there"
+                        break
+                route["checks"] += [replace(c, complete=not note, varies=bool(note), note=note or c.note) for c in checks]
+
     def _find_tool_gates(self, module: Module) -> None:
+        if self._placed is None:
+            self._gates_in_agents()
         for node in module.nodes:
             if not isinstance(node, ast.Call) or not self._is_vsl(module, node.func):
                 continue
@@ -2720,7 +2798,8 @@ class DecisionScan:
             if not isinstance(table, ast.Dict):
                 self._note(f"A VSL gate is set up while the program runs, so we couldn't match it to a tool (`{where}`).")
                 continue
-            attached = made == "VSLToolMiddleware" or id(node) in self.adk_callbacks or self._attached(module, node)
+            in_agents = id(node) in (self._placed or set())
+            attached = in_agents or self._used(module, node) if made == "VSLToolMiddleware" else id(node) in self.adk_callbacks or self._attached(module, node)
             for key, value in zip(table.keys, table.values):
                 name = self.repo.string(home, key)
                 if name is None:
@@ -2732,6 +2811,8 @@ class DecisionScan:
                         check.complete, check.note = False, "A VSL gate is declared but never attached"
                 matched = [a for a in self.actions if a.type == "tool_call" and a.name == name]
                 for action in matched:
+                    if in_agents and action.routes:
+                        continue  # counted where it was given to the agent
                     bound = self._gated_routes(module, node, action)
                     if bound is None:
                         action.checks += checks
@@ -2751,13 +2832,17 @@ class DecisionScan:
             call, home = route["call"], route["module"]
             if not isinstance(call, ast.Call):
                 continue
-            uses = [self.repo.value(home, i)[0] for i, _ in self.repo.items(home, keyword(call, "middleware"))]
             tools = self.repo.value(home, keyword(call, "tools") or (call.args[1] if len(call.args) > 1 else None))[0]
             wrapped = any(isinstance(n, ast.Attribute) and n.attr == "gate_tools" and (n.value is gate or (name and dotted_name(n.value).split(".")[-1] == name))
                           for n in ast.walk(tools)) if tools is not None else False
-            if any(u is gate for u in uses) or wrapped:
+            if wrapped:
                 found.append(route)
         return found or None
+
+    def _used(self, module: Module, node: ast.Call) -> bool:
+        """Whether anything uses this middleware: it is written straight into something, or the name it was given is read somewhere."""
+        name = self._target(module, node)
+        return not name or name.split(".")[-1] in self._loads
 
     def _attached(self, module: Module, node: ast.Call) -> bool:
         parent = module.parents.get(node)

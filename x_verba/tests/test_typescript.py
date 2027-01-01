@@ -123,7 +123,7 @@ export const agent = createAgent({ model: "openai:gpt-5", tools: [wipe, shell],
     shell = point(report, "run_command")
     assert shell["group"] == "runs_code" and shell["check"]["kind"] == "not_recognised"
     assert report["overview"]["ai_models"][0]["name"] == "gpt-5"
-    assert not any("Add checks" in link["name"] for link in report["how_to_fix"]["links"])  # there is no LangChain guide for TypeScript yet
+    assert [link["url"].rpartition("/")[2] for link in report["how_to_fix"]["links"]] == ["VSL-Core", "VSL-Corejs", "VSL-LangChainjs"]
 
 
 @pytest.mark.parametrize("before, body, why", [

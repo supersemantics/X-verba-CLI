@@ -59,7 +59,7 @@ You don't need VSL to run a scan. Adding checks is a separate step: each link in
 | Framework | `x-verba scan` | Add checks with |
 |---|---|---|
 | LangGraph | Python, TypeScript | [Python](https://github.com/supersemantics/VSL-Langgraph), [TypeScript](https://github.com/supersemantics/VSL-Langgraphjs) |
-| LangChain | Python, TypeScript | [Python](https://github.com/supersemantics/VSL-LangChain) |
+| LangChain | Python, TypeScript | [Python](https://github.com/supersemantics/VSL-LangChain), [TypeScript](https://github.com/supersemantics/VSL-LangChainjs) |
 | OpenAI Agents SDK | Python | [Python](https://github.com/supersemantics/vsl-openai-agents) |
 | CrewAI | Python | [Python](https://github.com/supersemantics/vsl-crewai) |
 | Google ADK | Python | [Python](https://github.com/supersemantics/vsl-google-adk) |
