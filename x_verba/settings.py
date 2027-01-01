@@ -38,8 +38,8 @@ class Way:
 
 @dataclass
 class Found:
-    sure: dict[str, Any] = field(default_factory=dict)
-    maybe: dict[str, Any] = field(default_factory=dict)  # everything in `sure`, and more
+    sure: dict[Any, Any] = field(default_factory=dict)
+    maybe: dict[Any, Any] = field(default_factory=dict)  # everything in `sure`, and more
     unread: bool = False  # part of it is something we couldn't follow
 
     def add(self, other: "Found") -> None:

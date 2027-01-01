@@ -31,7 +31,7 @@ ADAPTER_REPOS = {
     "Microsoft Agent Framework": "VSL-Microsoft-agent-framework", "AWS Strands": "vsl-strands", "AWS Bedrock AgentCore": "vsl-agentcore",
     "Microsoft Agent Governance Toolkit": "VSL-agent-governance-toolkit", ADK: "vsl-google-adk", "ROS 2": "VSL-ROS2",
 }
-TYPESCRIPT_REPOS = {LANGGRAPH: "VSL-Langgraphjs", "AWS Strands (TypeScript)": "vsl-strandsjs", "AWS Bedrock AgentCore (TypeScript)": "vsl-agentcorejs"}
+TYPESCRIPT_REPOS = {LANGGRAPH: "VSL-Langgraphjs", LANGCHAIN: "VSL-LangChainjs", "AWS Strands (TypeScript)": "vsl-strandsjs", "AWS Bedrock AgentCore (TypeScript)": "vsl-agentcorejs"}
 GROUPS = {  # group -> (one, many, title)
     "changes_something": ("looks like it changes something", "look like they change something", "Looks like it changes something"),
     "runs_code": ("runs code or commands", "run code or commands", "Runs code or commands"),
@@ -92,7 +92,7 @@ def check_seen(action: "Action") -> dict[str, str]:
     """The kind of check in front of an action. A pattern we recognised, never a verdict on it."""
     def kind(check: Any) -> str:
         if check.source == "vsl":
-            return "vsl_gate" if check.complete or check.varies else ""
+            return "vsl_gate" if check.complete else ""  # the same goes for a gate
         if check.construct == "approval":
             return "person_approves" if check.complete else ""  # we saw a way round it: the note says so
         if check.construct in {"review", "loose"}:
@@ -101,7 +101,7 @@ def check_seen(action: "Action") -> dict[str, str]:
 
     order = ["person_approves", "vsl_gate", "framework_guardrail", "own_rule"]
     seen = sorted(((k, c) for c in action.checks if (k := kind(c))), key=lambda pair: (order.index(pair[0]), not pair[1].complete))
-    partial = next((c for c in action.checks if c.construct == "approval" and not c.complete), None)
+    partial = next((c for c in action.checks if c.construct == "approval" and not c.complete), None) or next((c for c in action.checks if c.source == "vsl" and c.varies), None)
     if not seen and (loose := partial or next((c for c in action.checks if c.construct == "loose"), None)):
         return {"kind": "cannot_match", "note": loose.note}
     if not seen:
@@ -241,6 +241,13 @@ check = {adapter}({identity}).compile_invariant(Invariant(
     elif action.host == "create_agent":
         code += f'gate = VSLToolMiddleware({{{_quoted(action.name)}: check}})\n# then: create_agent(..., middleware=[gate])'
         where = "Paste it above your agent"
+    elif action.host == "create_deep_agent":
+        code = code.replace(f"from {package} import", f"from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT\nfrom {package} import", 1)
+        code += (f'gate = VSLToolMiddleware({{{_quoted(action.name)}: check}})\n'
+                 "# The built-in helper agent has the same tools, but not your agent's middleware. Give it the gate too:\n"
+                 'helper = {**GENERAL_PURPOSE_SUBAGENT, "middleware": [gate]}\n'
+                 "# then: create_deep_agent(..., middleware=[gate], subagents=[helper])")
+        where = "Paste it above your agent"
     else:
         code = code.replace(f"from {package} import", f"from langgraph.prebuilt import ToolNode\nfrom {package} import", 1)
         code += (f'gate = VSLToolMiddleware({{{_quoted(action.name)}: check}})\n'
@@ -257,13 +264,16 @@ def _what_a_step_has(action: "Action") -> str:
 
 def _first_check_in_typescript(action: "Action") -> dict[str, str]:
     on_graph = bool(action.node_fn)
+    on_agent = not on_graph and action.host == "create_agent"  # only `createAgent` takes middleware for every way its tools can run
+    adapter, helper, package = (("LangChainAdapter", ", vslToolMiddleware", "@supersemantics/vsl-langchain") if on_agent
+                                else ("LangGraphAdapter", ", gatedNode" if on_graph else "", "@supersemantics/vsl-langgraph"))
     slug = re.sub(r"[^a-z0-9]+", "-", action.name.lower()).strip("-") or "action"
     given = "state" if on_graph else "input"
     has = _what_a_step_has(action) if on_graph else f"input has: {', '.join(action.params) or 'what the model asked for'}"
     code = f"""import {{ Invariant }} from "@supersemantics/vsl-core";
-import {{ LangGraphAdapter{', gatedNode' if on_graph else ''} }} from "@supersemantics/vsl-langgraph";
+import {{ {adapter}{helper} }} from "{package}";
 
-const check = new LangGraphAdapter().compileInvariant(new Invariant({{
+const check = new {adapter}().compileInvariant(new Invariant({{
   name: "{slug}-allowed",
   description: {_quoted(plain_name(action) + ": only when the rule allows it.")},
   rule: async ({given}) => {{
@@ -276,11 +286,15 @@ const check = new LangGraphAdapter().compileInvariant(new Invariant({{
         step = action.node_fn if re.fullmatch(r"[A-Za-z_$][\w$]*", action.node_fn) and not re.fullmatch(r"fn\d+_\d+", action.node_fn) else "yourStep"
         code += f"// in place of the line that adds this step now:\n.addNode({_quoted(action.name)}, gatedNode(check, {step}))"
         where = "Paste it above your graph"
+    elif on_agent:
+        code += (f"const gate = vslToolMiddleware({{ {_quoted(action.name)}: check }});\n"
+                 "// then: createAgent({ ..., middleware: [gate] }), with gate last if there are others")
+        where = "Paste it above your agent"
     else:
         code += "// then make this the first line of the tool's own function:\nawait check(input);"
         where = "Paste it above the tool"
     return {"action": action.name, "construct": "Invariant", "where": where, "language": "typescript",
-            "install": "npm install @supersemantics/vsl-core @supersemantics/vsl-langgraph", "example": code}
+            "install": f"npm install @supersemantics/vsl-core {package}", "example": code}
 
 
 def _and(names: list[str]) -> str:
@@ -291,7 +305,7 @@ def _found(total: int, steps: bool) -> str:
     return "We found at least " + (f"{_many(total, 'action')} this agent can take" if steps else f"{_many(total, 'tool')} your AI can use")
 
 
-def _headline(frameworks: list[str], counts: dict[str, int], steps: bool, matter: int, recognised: int, unmatched: int, unread: int, partly: int, not_yet: list[str]) -> str:
+def _headline(frameworks: list[str], counts: dict[str, int], steps: bool, matter: int, recognised: int, unmatched: int, unread: int, partly: int, gated: int, not_yet: list[str]) -> str:
     built = f"Built with {_and(frameworks)}. " if frameworks else ""
     total = sum(counts.values())
     if not total and not_yet and not frameworks:
@@ -306,17 +320,21 @@ def _headline(frameworks: list[str], counts: dict[str, int], steps: bool, matter
         text += " We recognised a check in front of " + ("the one that matters." if matter == 1 else f"{'all ' if recognised == matter else f'{recognised} of the '}{matter} that matter.")
     if partly and not unmatched:
         text += " We saw a pause before some of it, and code that can skip it."
+    elif gated and not unmatched:
+        text += " We saw a VSL gate before " + ("it" if matter == 1 else "some of it") + ", and a way round it."
     elif unread and not unmatched:
         text += " Something runs before each tool, but we couldn't read what it checks."
     return text
 
 
-def _ask(matter: int, recognised: int, unmatched: int, unread: int, partly: int, you_decide: int) -> str:
+def _ask(matter: int, recognised: int, unmatched: int, unread: int, partly: int, gated: int, you_decide: int) -> str:
     """The question to leave the reader with. We ask, because the code can't prove that a check is missing."""
     if unmatched:
         return "Do you know which ones?"
     if partly:
         return "Do you know when nobody is asked?"
+    if gated:
+        return "Do you know when it is skipped?"
     if unread and recognised + unread >= matter:
         return "Do you know what it checks?"
     if matter > recognised:
@@ -331,18 +349,19 @@ def _ask(matter: int, recognised: int, unmatched: int, unread: int, partly: int,
 NOTHING_TO_READ = "We found no code here that we can read. We read Python files, and TypeScript or JavaScript that uses LangGraph or LangChain."
 
 
-def _links(scan: "DecisionScan") -> list[dict[str, str]]:
-    """VSL-Core and the setup guide for each framework, in the languages this project is written in."""
+def _links(scan: "DecisionScan", first: Optional[dict[str, str]]) -> list[dict[str, str]]:
+    """VSL-Core and the setup guide for each framework, in the languages this project is written in, and for the first check we suggest."""
     python, script = "Python" in scan.languages or not scan.languages, any(name != "Python" for name in scan.languages)
     links = [{"name": "VSL-Core", "url": CORE, "what": "The rules, gates and records. Free and open source."}]
     if script:
         links.append({"name": "VSL-Core for TypeScript", "url": GITHUB + "VSL-Corejs", "what": "The same rules, gates and records, from npm."})
-    for framework in [*scan.frameworks, *scan.not_yet]:
+    also = [LANGCHAIN] if first and "vsl-langchain" in first["install"] and LANGCHAIN not in scan.frameworks else []  # it also gates the tools of a LangGraph agent
+    for framework in [*scan.frameworks, *also, *scan.not_yet]:
         what = "The setup guide for checking an action before your agent takes it."
         shown = framework.removesuffix(" (TypeScript)")
-        if python and framework in ADAPTER_REPOS:
+        if python and framework in ADAPTER_REPOS and not (framework in also and first["language"] != "python"):
             links.append({"name": f"Add checks to {shown}", "url": GITHUB + ADAPTER_REPOS[framework], "what": what})
-        if (script or framework != shown) and framework in TYPESCRIPT_REPOS:
+        if (script or framework != shown) and framework in TYPESCRIPT_REPOS and not (framework in also and first["language"] == "python"):
             links.append({"name": f"Add checks to {shown} in TypeScript", "url": GITHUB + TYPESCRIPT_REPOS[framework], "what": what})
     return links
 
@@ -362,8 +381,9 @@ def build_report(scan: "DecisionScan") -> dict[str, Any]:
     recognised = sum(check_seen(a)["kind"] not in {"not_recognised", "cannot_match"} for a in matter)
     unsure = [a for a in matter or actions if check_seen(a)["kind"] == "cannot_match"]
     partly = sum(any(c.construct == "approval" for c in a.checks) for a in unsure)  # a person approves it, but there is a way round
-    unread = sum(all(c.name != "interrupt" and c.construct != "approval" for c in a.checks) for a in unsure)  # something runs first, and we couldn't read it
-    unmatched = len(unsure) - unread - partly  # it pauses for a person, and we couldn't tell for what
+    gated = sum(any(c.source == "vsl" and c.varies for c in a.checks) and all(c.construct != "approval" for c in a.checks) for a in unsure)  # the same, with a VSL gate
+    unread = sum(all(c.name != "interrupt" and c.construct != "approval" and not c.varies for c in a.checks) for a in unsure)  # something runs first, and we couldn't read it
+    unmatched = len(unsure) - unread - partly - gated  # it pauses for a person, and we couldn't tell for what
     notes = list(scan.notes)
     if scan.not_yet:
         notes.append(f"This version can't read {', '.join(scan.not_yet)} code yet, so that part is not in this report.")
@@ -385,9 +405,9 @@ def build_report(scan: "DecisionScan") -> dict[str, Any]:
     if scan.repo.unreadable:
         notes.append(f"{_many(len(scan.repo.unreadable), 'file')} couldn't be read, so a tool there would be missed: "
                      f"{', '.join(f'`{p}` ({why})' for p, why in list(scan.repo.unreadable.items())[:3])}.")
-    fix: dict[str, Any] = {"decide_first": _questions(actions, scan), "links": _links(scan), "contact": CONTACT}
     likely = [a for a in actions if a.group == "you_decide" and a.why.startswith("its name suggests")]
     first = _first_check(matter) or _first_check([a for a in likely if a.type == "tool_call"])
+    fix: dict[str, Any] = {"decide_first": _questions(actions, scan), "links": _links(scan, first), "contact": CONTACT}
     if first:
         fix["first_check"] = first
     report = {
@@ -395,8 +415,8 @@ def build_report(scan: "DecisionScan") -> dict[str, Any]:
         "project": {"name": scan.root.stem if scan.root.is_file() else scan.root.name, "frameworks": scan.frameworks, "language": _and(scan.languages) or "Python", "files_read": len(scan.repo.modules)},
         "overview": {
             "found": _found(len(actions), any(a.node_fn for a in actions)),
-            "headline": NOTHING_TO_READ if not scan.repo.modules and not scan.not_yet else _headline(scan.frameworks, counts, any(a.node_fn for a in actions), len(matter), recognised, unmatched, unread, partly, scan.not_yet),
-            "question": _ask(len(matter), recognised, unmatched, unread, partly, counts["you_decide"]),
+            "headline": NOTHING_TO_READ if not scan.repo.modules and not scan.not_yet else _headline(scan.frameworks, counts, any(a.node_fn for a in actions), len(matter), recognised, unmatched, unread, partly, gated, scan.not_yet),
+            "question": _ask(len(matter), recognised, unmatched, unread, partly, gated, counts["you_decide"]),
             "ai_models": find_models(scan),
             "actions": len(actions), **counts, "that_matter": len(matter), "that_matter_with_a_check_we_recognised": recognised, "pauses_we_could_not_match": unmatched > 0,
             "ai_calls": len(calls), "ai_calls_that_decide": sum(a.role == "decides" for a in calls),
