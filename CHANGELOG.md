@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.12.1: what Microsoft's harness agent brings along
+
+**Before:** for agents made with `create_harness_agent(...)`, some of what the AI can do was missing from the report.
+
+**After,** for Microsoft Agent Framework in Python:
+
+- **Code the AI writes itself** (`MontyCodeActProvider`, `HyperlightCodeActProvider`) shows as "Execute code", with the tools that code can call. If one of those tools needs a person's approval, the framework asks before any of the code runs, and the report shows that.
+- **Skills** given with `skills_provider=` or `skills_paths=` are listed. Whether a skill can run scripts is also read from its sources (`FileSkillsSource(..., script_runner=...)`) and from `@skill.script`. `script_runner=None` no longer counts as running scripts.
+- **Background agents** show as "Hand over to ...".
+- **Something that is only switched on in some cases,** such as file access behind an `if`, is listed.
+- **A shell that a helper function makes** is followed. Before, the note blamed a setting that wasn't there.
+
 ## 0.12.0: reads Microsoft Agent Framework in Python
 
 **Before:** a project built with Microsoft Agent Framework got a note saying we can't read it yet.

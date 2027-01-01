@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
 
 from .agents import (
     Kit, ToolFilter, added_later, agent_calls, argument, calls_of, elements, follow, from_callers, function_behind, gathered, hand_over, inside_class, named_in,
-    one_tool, pause_ahead, paused_by, reach, settle_handovers,
+    one_tool, opened, pause_ahead, paused_by, reach, settle_handovers,
 )
 from .decision_scan import (
     GATE_SETTING, MAF, PAUSE, PAUSE_SETTING, PAUSE_SOME, WRITES, Action, Check, Function, Module, dotted_name, keyword, own_nodes, text_of,
@@ -318,21 +318,16 @@ def _from_client(scan: "DecisionScan", module: Module, call: ast.Call, hops: int
     return [tool]
 
 
-def _shell(scan: "DecisionScan", module: Module, node: Optional[ast.AST], hops: int = 5) -> Optional[ast.Call]:
-    """The `LocalShellTool(...)` behind a name, behind `shell.as_function()` or handed over by the code that calls. Of several, one that doesn't ask a person."""
-    node, module = follow(scan, module, node)
-    node = node.value if isinstance(node, ast.Await) else node
-    if not hops or node is None:
-        return None
-    if isinstance(node, ast.Name):  # def build_agent(shell):
-        found = [shell for given, home in from_callers(scan, module, node) if (shell := _shell(scan, home, given, hops - 1)) is not None]
-        return next((shell for shell in found if text_of(keyword(shell, "approval_mode")) not in {None, "always_require"}), found[0] if found else None)
-    if not isinstance(node, ast.Call):
-        return None
-    if _made(scan, module, node) in {"LocalShellTool", "DockerShellTool"}:
-        return node
-    how = node.func.attr if isinstance(node.func, ast.Attribute) else ""
-    return _shell(scan, module, node.func.value if how == "as_function" else node.args[0] if how == "enter_async_context" and node.args else None, hops - 1)  # type: ignore[attr-defined]
+def _shell(scan: "DecisionScan", module: Module, node: Optional[ast.AST], hops: int = 3) -> Optional[ast.Call]:
+    """The `LocalShellTool(...)` behind a name, behind `shell.as_function()` or made by a helper. Of several, one that doesn't ask a person."""
+    found: list[ast.Call] = []
+    for value, home in opened(scan, module, node) if hops else []:
+        if isinstance(value, ast.Call) and _made(scan, home, value) in {"LocalShellTool", "DockerShellTool"}:
+            found.append(value)
+        elif isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr == "as_function" and (
+                shell := _shell(scan, home, value.func.value, hops - 1)) is not None:
+            found.append(shell)
+    return next((shell for shell in found if text_of(keyword(shell, "approval_mode")) not in {None, "always_require"}), found[0] if found else None)
 
 
 def _ready(scan: "DecisionScan", module: Module, element: ast.AST) -> Optional[list[Action]]:
@@ -374,6 +369,8 @@ def _ready(scan: "DecisionScan", module: Module, element: ast.AST) -> Optional[l
         return _mcp(scan, module, element)
     if made in WRAPS:
         return _wrapped(scan, module, element, 3) or [scan._outside(made, ("unsure", "we couldn't read its code", ""), module, element.lineno, MAF)]
+    if made.endswith(("CodeActProvider", "ExecuteCodeTool")):
+        return _code_runner(scan, module, element)
     if made in STORE:
         given, asks = STORE[made]
         tool = scan._outside(scan.repo.string(module, keyword(element, "name")) or made.removeprefix("create_").removesuffix("_tool").replace("_", " ").capitalize(),
@@ -397,15 +394,54 @@ def _remote(scan: "DecisionScan", module: Module, made: Optional[ast.AST]) -> st
 KIT = Kit(MAF, _ready, _agent_kind, _toolset, _remote)
 
 
+def _code_runner(scan: "DecisionScan", module: Module, call: ast.Call) -> list[Action]:
+    """`MontyCodeActProvider(tools=[...])`: the model writes code, and that code can call the tools. A person is asked once, before the code runs."""
+    since, line = len(scan.ways_in), call.lineno
+    inner = [t for element, home in elements(scan, module, keyword(call, "tools")) for t in one_tool(KIT, scan, home, element)]
+    asked = any(c.name == "approval_mode" and c.complete for c in [*(way[1] for way in scan.ways_in[since:] if way[1]), *(c for t in inner for c in t.checks)])
+    runs = scan._outside("Execute code", ("changes", "runs code the model writes, in a sandbox", "scope_escalation"), module, line, MAF)
+    approve(scan, runs, ast.Constant("always_require") if asked else keyword(call, "approval_mode"), module, line)  # one tool that asks is enough
+    paused_by(scan, since, next((c for c in runs.checks if c.name == "approval_mode"), None))
+    return [runs, *inner]
+
+
+def _runs_scripts(scan: "DecisionScan", module: Module, call: ast.Call, hops: int = 6) -> bool:
+    """Whether the skills come with scripts the agent can run: a runner for files, on the provider or on one of its sources, or functions marked `@skill.script`."""
+    if any(given is not None and not (isinstance(given, ast.Constant) and not given.value) for given in (
+            keyword(call, word) for word in ("script_runner", "script_executor", "code_executor", "scripts"))):
+        return True
+    made, (kind, there) = _made(scan, module, call), scan._class_named(module, call.func)
+    marked = lambda f: [d for d in f.node.decorator_list if dotted_name(d.func if isinstance(d, ast.Call) else d).endswith(".script")]  # noqa: E731
+    if kind is not None and any(name.startswith(f"{kind.name}.") and marked(f) for name, f in there.functions.items()):
+        return True
+    for f in module.functions.values() if made == "InlineSkill" or made == "Skill" else []:
+        if any(follow(scan, module, (d.func if isinstance(d, ast.Call) else d).value)[0] is call for d in marked(f)):  # type: ignore[attr-defined]
+            return True
+    for given in [*call.args, *(k.value for k in call.keywords)] if hops else []:
+        given = given.value if isinstance(given, (ast.Subscript, ast.Starred)) else given
+        for value, home in opened(scan, module, given):
+            value = value.value if isinstance(value, ast.Subscript) else value  # sources[0]
+            for element, where in elements(scan, home, value) if isinstance(value, (ast.List, ast.Tuple, ast.Name)) else [(value, home)]:
+                inside = follow(scan, where, element)
+                if isinstance(inside[0], ast.Call) and inside[0] is not call and _is_skill(scan, inside[1], inside[0]) and _runs_scripts(scan, inside[1], inside[0], hops - 1):
+                    return True
+    return False
+
+
+def _is_skill(scan: "DecisionScan", module: Module, call: ast.Call) -> bool:
+    kind, _ = scan._class_named(module, call.func)
+    names = [_made(scan, module, call), *(dotted_name(base).split(".")[-1] for base in (kind.bases if kind is not None else []))]
+    return any(name.endswith(("Skill", "SkillsSource")) for name in names)
+
+
 def _from_providers(scan: "DecisionScan", module: Module, call: ast.Call) -> list[Action]:
-    """`context_providers=[...]` can hand the agent tools as well."""
+    """`context_providers=[...]` can hand the agent tools as well, and so can `skills_provider=` of `create_harness_agent`."""
     found: list[Action] = []
-    for item, home in elements(scan, module, keyword(call, "context_providers", "context_provider")):
-        value, home = follow(scan, home, item)
-        helper = scan.repo.function(home, value.func, value) if isinstance(value, ast.Call) else None
-        if helper is not None:  # build_skills()
-            back = next((n.value for n in own_nodes(helper.node) if isinstance(n, ast.Return) and n.value is not None), None)
-            value, home = follow(scan, helper.module, back)
+    given = list(elements(scan, module, keyword(call, "context_providers", "context_provider")))
+    harness = _made(scan, module, call) == "create_harness_agent"
+    if harness and (skills := keyword(call, "skills_provider")) is not None:
+        given.append((skills, module))
+    for value, home in {id(v): (v, h) for item, where in given for v, h in opened(scan, where, item)}.values():
         if not isinstance(value, ast.Call):
             continue
         made, line = _made(scan, home, value), value.lineno
@@ -416,18 +452,19 @@ def _from_providers(scan: "DecisionScan", module: Module, call: ast.Call) -> lis
                 approve(scan, tool, ast.Constant("never_require" if off("disable_write_tool_approval") else "always_require"), home, line)
                 found.append(tool)
         elif made.startswith("SkillsProvider") or (isinstance(value.func, ast.Attribute) and scan.repo.origin(home, value.func).split(".")[-2:-1] == ["SkillsProvider"]):
-            runs = keyword(value, "script_runner", "script_executor", "code_executor")
-            given = ("changes", "runs the scripts that come with a skill", "scope_escalation") if runs is not None else ("reads", "only loads instructions", "")
-            tool = scan._outside("Skills", given, home, line, MAF)
-            if runs is not None and keyword(value, "require_script_approval") is not None:  # its older name
+            runs = _runs_scripts(scan, home, value)
+            tool = scan._outside("Skills", ("changes", "runs the scripts that come with a skill", "scope_escalation") if runs else ("reads", "only loads instructions", ""), home, line, MAF)
+            if runs and keyword(value, "require_script_approval") is not None:  # its older name
                 approve(scan, tool, ast.Constant("always_require" if off("require_script_approval") else "never_require"), home, line)
-            elif runs is not None and not off("disable_run_skill_script_approval"):
+            elif runs and not off("disable_run_skill_script_approval"):
                 tool.checks.append(Check("framework", "approval", "approval_mode", f"{home.path}:{line}", complete=False,
                                          note="Newer versions of Microsoft Agent Framework pause for a person before a skill runs a script. Does yours?"))
             found.append(tool)
-        elif made == "ShellEnvironmentProvider" or made:
-            continue
-        else:
+        elif made.endswith("CodeActProvider"):
+            found += _code_runner(scan, home, value)
+        elif made == "BackgroundAgentsProvider":
+            found += [hand_over(KIT, scan, where, each, line) for each, where in elements(scan, home, keyword(value, "agents") or (value.args[0] if value.args else None))]
+        elif not made:
             kind, there = scan._class_named(home, value.func)
             for name, function in there.functions.items() if kind is not None else []:
                 if not name.startswith(f"{kind.name}."):
@@ -708,7 +745,8 @@ def _given(scan: "DecisionScan", module: Module, call: ast.Call) -> list[Action]
 def _harness(scan: "DecisionScan", module: Module, call: ast.Call) -> list[Action]:
     """What `create_harness_agent(...)` brings along when it is asked to."""
     found = []
-    on = lambda word: (v := scan.repo.value(module, keyword(call, word))[0]) is not None and not (isinstance(v, ast.Constant) and not v.value)  # noqa: E731
+    says = lambda word: [not (isinstance(v, ast.Constant) and not v.value) for v, _ in opened(scan, module, keyword(call, word))]  # noqa: E731
+    on = lambda word: any(says(word)) if not word.startswith("file_access_disable") else bool(says(word)) and all(says(word))  # noqa: E731  # it may be there: that is enough to show it
     if on("file_access_store") and not on("file_access_disable_write_tools"):
         found.append(scan._outside("File access", WRITES, module, call.lineno, MAF))
         approve(scan, found[-1], ast.Constant("never_require" if on("file_access_disable_write_tool_approval") else "always_require"), module, call.lineno)
@@ -718,7 +756,12 @@ def _harness(scan: "DecisionScan", module: Module, call: ast.Call) -> list[Actio
         if shell is not None:
             approve(scan, found[-1], keyword(shell, "approval_mode"), module, call.lineno, "yes")
         else:  # we can't see how it was made, so we can't say that it asks
-            found[-1].checks.append(Check("framework", "approval", "approval_mode", f"{module.path}:{call.lineno}", complete=False, note=PAUSE_SETTING))
+            found[-1].checks.append(Check("framework", "approval", "approval_mode", f"{module.path}:{call.lineno}", complete=False,
+                                          note="Microsoft's own shell pauses for a person first, unless that is switched off. Is it on here?"))
+    if on("skills_paths"):
+        found.append(scan._outside("Skills", ("reads", "only loads instructions", ""), module, call.lineno, MAF))
+    for each, where in elements(scan, module, keyword(call, "background_agents")):
+        found.append(hand_over(KIT, scan, where, each, call.lineno))
     return found
 
 
@@ -1296,7 +1339,8 @@ def _approves_by_itself(scan: "DecisionScan", layer: Layer, name: str) -> bool:
     for item, home in elements(scan, layer.home, keyword(layer.node, "auto_approval_rules")):
         own = dotted_name(item.func if isinstance(item, ast.Call) else item).split(".")[-1]
         if own.endswith("tools_auto_approval_rule"):  # the framework's own rules are about its own file and skill tools
-            if "all_tools" in own and name in ITS_OWN:
+            owner = dotted_name(item.func if isinstance(item, ast.Call) else item).split(".")[-2:-1]
+            if "all_tools" in own and name in ITS_OWN and {"FileAccessProvider": "File access", "SkillsProvider": "Skills"}.get("".join(owner), name) == name:
                 return True
             continue
         function = function_behind(scan, home, item)
