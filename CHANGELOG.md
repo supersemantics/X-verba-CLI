@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.12.0: reads Microsoft Agent Framework in Python
+
+**Before:** a project built with Microsoft Agent Framework got a note saying we can't read it yet.
+
+**After:** it gets a full report, like the other frameworks. It reads:
+
+- **Agents** made with `Agent(...)`, `client.as_agent(...)`, `create_harness_agent(...)` and the older `ChatAgent` and `create_agent`.
+- **Their tools:** plain functions, `@tool`, `FunctionTool`, MCP servers, and the ready-made ones such as web search, code interpreter and shell.
+- **Agents that start other agents:** `agent.as_tool()` and `HandoffBuilder`.
+- **Workflows:** `WorkflowBuilder` with its steps, and `@workflow` functions.
+
+These checks are recognised in front of a tool or step:
+
+- **`approval_mode="always_require"` shows as "Pauses for a person".** If an automatic rule can say yes instead, the code answers the request with a yes, or one yes covers every later call, it is "Can't tell". The note says where.
+- **A function middleware shows as a guardrail for the tools it can stop.** One that only logs or retries isn't counted, and one that guards `send_email` isn't shown in front of `issue_refund`.
+- **`ctx.request_info(...)` in a workflow** shows in front of the steps that come after it. If there is a way round, it is "Can't tell".
+- **Microsoft's own security policy** (`SecureAgentConfig`) shows as a guardrail.
+- **VSL gates** from `vsl-maf` show as a VSL gate, with the name of your rule.
+
+"Add your first check" uses `vsl-maf` for these projects, and the report links its setup guide.
+
+Agents that run as a service somewhere else, and agents written in YAML, can't be read from the code. The report says so.
+
+Google ADK projects are read better too:
+
+- **A pause on a `FunctionTool(...)` only counts for the agents that are given it.** Another agent that has the same function without the pause no longer shows one.
+- **Handing over to an agent that comes in as an argument** names that agent. Before, the report said it couldn't find it.
+- **`tools = tools or []`** no longer stops a file from being read.
+
+For every framework, the overview now says "We saw a pause before some of it, but it may not cover every case." Before, it said "and code that can skip it", also when a setting or a version decides.
+
+The report format is unchanged.
+
 ## 0.11.4: reads the new VSL adapter for LangChain in TypeScript
 
 **Before:** a tool protected by `vslToolMiddleware`, from the new `@supersemantics/vsl-langchain`, showed "We didn't recognise one". The first check suggested for a LangChain agent in TypeScript used the LangGraph adapter.

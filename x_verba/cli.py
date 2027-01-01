@@ -39,9 +39,10 @@ def scan(path, output_format, output, include_tests):
     Show what an agent can do, what kind of check is in front, and how to add one.
 
     Reads Python agents built with LangGraph, LangChain, OpenAI Agents SDK,
-    CrewAI and Google ADK, and TypeScript or JavaScript agents built with
-    LangGraph and LangChain. Writes nothing into the project it reads. Give it a
-    report you saved as JSON to write that report in another format.
+    CrewAI, Google ADK and Microsoft Agent Framework, and TypeScript or
+    JavaScript agents built with LangGraph and LangChain. Writes nothing into
+    the project it reads. Give it a report you saved as JSON to write that
+    report in another format.
     """
     from .decision_report import REPORT_VERSION, render
     from .decision_scan import DecisionScan

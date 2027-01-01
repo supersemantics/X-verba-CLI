@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 from .ai_models import find_models
-from .decision_scan import ADK, CREWAI, LANGCHAIN, LANGGRAPH, OPENAI, words
+from .decision_scan import ADK, CREWAI, LANGCHAIN, LANGGRAPH, MAF, OPENAI, words
 
 if TYPE_CHECKING:
     from .decision_scan import Action, DecisionScan
@@ -28,7 +28,7 @@ CORE = GITHUB + "VSL-Core"
 CONTACT = "hello@supersemantics.org"
 ADAPTER_REPOS = {
     LANGGRAPH: "VSL-Langgraph", LANGCHAIN: "VSL-LangChain", OPENAI: "vsl-openai-agents", CREWAI: "vsl-crewai",
-    "Microsoft Agent Framework": "VSL-Microsoft-agent-framework", "AWS Strands": "vsl-strands", "AWS Bedrock AgentCore": "vsl-agentcore",
+    MAF: "VSL-Microsoft-agent-framework", "AWS Strands": "vsl-strands", "AWS Bedrock AgentCore": "vsl-agentcore",
     "Microsoft Agent Governance Toolkit": "VSL-agent-governance-toolkit", ADK: "vsl-google-adk", "ROS 2": "VSL-ROS2",
 }
 TYPESCRIPT_REPOS = {LANGGRAPH: "VSL-Langgraphjs", LANGCHAIN: "VSL-LangChainjs", "AWS Strands (TypeScript)": "vsl-strandsjs", "AWS Bedrock AgentCore (TypeScript)": "vsl-agentcorejs"}
@@ -178,6 +178,7 @@ ADAPTERS = {
     OPENAI: ("OpenAIAgentsAdapter", "vsl_openai_agents", "pip install vsl-openai-agents"),
     CREWAI: ("CrewAIAdapter", "vsl_crewai", "pip install vsl-crewai"),
     ADK: ("GoogleADKAdapter", "vsl_google_adk", "pip install vsl-google-adk"),
+    MAF: ("MAFAdapter", "vsl_maf", "pip install vsl-maf"),
     LANGCHAIN: ("LangChainAdapter", "vsl_langchain", "pip install vsl-langchain"),
     LANGGRAPH: ("LangGraphAdapter", "vsl_langgraph", "pip install vsl-langgraph"),
 }
@@ -187,7 +188,7 @@ def _first_check(matter: list["Action"]) -> Optional[dict[str, str]]:
     """A rule to paste in front of one action that has none, the hardest to undo first."""
     order = {"irreversible": 0, "scope_escalation": 1, "external_side_effect": 2}
     ready = [a for a in matter if check_seen(a)["kind"] in {"not_recognised", "cannot_match"} and a.framework in ADAPTERS and a.function
-             and not (a.framework == ADK and a.node_fn)]  # the ADK gate sits in front of tools, and a workflow step isn't one
+             and not (a.framework in {ADK, MAF} and a.node_fn)]  # their gates sit in front of tools, and a workflow step isn't one
     if not ready:
         return None
     action = sorted(ready, key=lambda a: order.get(a.kind, 3))[0]
@@ -201,8 +202,9 @@ def _first_check(matter: list["Action"]) -> Optional[dict[str, str]]:
     slug = re.sub(r"[^a-z0-9]+", "_", action.name.lower()).strip("_") or "action"
     if slug[0].isdigit():
         slug = f"action_{slug}"
-    helper = {OPENAI: ", VSLToolGate", CREWAI: ", VSLToolGate", ADK: ", VSLToolGate", LANGCHAIN: ", VSLToolMiddleware", LANGGRAPH: ", gated_node"}[framework]
-    identity = "" if framework in {LANGCHAIN, LANGGRAPH} else f'identity_key="{(action.agent_var or "my-agent").replace("_", "-")}"'
+    helper = {OPENAI: ", VSLToolGate", CREWAI: ", VSLToolGate", ADK: ", VSLToolGate", LANGCHAIN: ", VSLToolMiddleware", LANGGRAPH: ", gated_node",
+              MAF: ", VSLFunctionMiddleware, tool_arguments"}[framework]
+    identity = "" if framework in {LANGCHAIN, LANGGRAPH, MAF} else f'identity_key="{(action.agent_var or "my-agent").replace("_", "-")}"'
     given = 'request["args"]' if framework == LANGCHAIN else "request"
     has = _what_a_step_has(action) if on_graph else f"{given} has: {', '.join(action.params) or 'what the model asked for'}"
     code = f"""from vsl_core import Invariant
@@ -235,6 +237,11 @@ check = {adapter}({identity}).compile_invariant(Invariant(
         else:
             code += f"# then: Agent(..., before_tool_callback={given})"
             where = "Paste it above your agent"
+    elif framework == MAF:
+        taken = any(route.get("layers") for route in action.routes)
+        code += (f'gate = VSLFunctionMiddleware(check, candidate_input_fn=tool_arguments, function_name={_quoted(action.name)})\n'
+                 f"# then, on {f'`{action.agent_var}`' if action.agent_var else 'every agent that has this tool'}: middleware=[{'your_middleware, ' if taken else ''}gate]")
+        where = "Paste it above your agent"
     elif on_graph:
         code += f'# in place of the line that adds this step now:\ngraph.add_node({_quoted(action.name)}, gated_node(check, {action.node_fn}))'
         where = "Paste it above your graph"
@@ -319,7 +326,7 @@ def _headline(frameworks: list[str], counts: dict[str, int], steps: bool, matter
     elif recognised:
         text += " We recognised a check in front of " + ("the one that matters." if matter == 1 else f"{'all ' if recognised == matter else f'{recognised} of the '}{matter} that matter.")
     if partly and not unmatched:
-        text += " We saw a pause before some of it, and code that can skip it."
+        text += " We saw a pause before some of it, but it may not cover every case."
     elif gated and not unmatched:
         text += " We saw a VSL gate before " + ("it" if matter == 1 else "some of it") + ", and a way round it."
     elif unread and not unmatched:
@@ -382,15 +389,14 @@ def build_report(scan: "DecisionScan") -> dict[str, Any]:
     unsure = [a for a in matter or actions if check_seen(a)["kind"] == "cannot_match"]
     partly = sum(any(c.construct == "approval" for c in a.checks) for a in unsure)  # a person approves it, but there is a way round
     gated = sum(any(c.source == "vsl" and c.varies for c in a.checks) and all(c.construct != "approval" for c in a.checks) for a in unsure)  # the same, with a VSL gate
-    unread = sum(all(c.name != "interrupt" and c.construct != "approval" and not c.varies for c in a.checks) for a in unsure)  # something runs first, and we couldn't read it
+    unread = sum(all(c.name not in {"interrupt", "request_info", "approval_mode"} and c.construct != "approval" and not c.varies for c in a.checks) for a in unsure)  # something runs first, and we couldn't read it
     unmatched = len(unsure) - unread - partly - gated  # it pauses for a person, and we couldn't tell for what
     notes = list(scan.notes)
     if scan.not_yet:
         notes.append(f"This version can't read {', '.join(scan.not_yet)} code yet, so that part is not in this report.")
     for (what, looks_at), places in scan.guardrails.items():
         more = f" and {len(places) - 1} more" if len(places) > 1 else ""
-        notes.append(f"This project uses an {what} ({places[0]}{more}). It checks {looks_at}, not each action, so we don't count it as a check in front."
-                     .replace(" an CrewAI", " a CrewAI"))
+        notes.append(f"This project uses {'an' if what[0] in 'AEIOUaeiou' else 'a'} {what} ({places[0]}{more}). It checks {looks_at}, not each action, so we don't count it as a check in front.")
     others = [_many(count, name if "notebook" in name else f"{name} file") for name, count in sorted(scan.repo.other_languages.items())]
     if others:
         notes.append(f"Only {_and(scan.languages) or 'Python'} files were read. Not read: {', '.join(others)}.")

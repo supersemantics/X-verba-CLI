@@ -73,6 +73,7 @@ def _dotted(node: ast.AST) -> str:
 
 
 def find_models(scan: "DecisionScan") -> list[dict[str, Any]]:
+    from . import maf
     found: dict[str, dict[str, Any]] = {}
 
     def add(raw: str, changes: bool, where: str, local: bool) -> None:
@@ -90,10 +91,11 @@ def find_models(scan: "DecisionScan") -> list[dict[str, Any]]:
                 func = node.func.value if isinstance(node.func, ast.Subscript) else node.func
                 text = _dotted(func)
                 last = text.split(".")[-1]
-                if not (MAKERS.match(last) or CALLS.search(text)):
+                of_maf = maf.from_maf(scan.repo.origin(module, func)) or (last in maf.MAKES_AGENT and maf.uses_it(module))
+                if not (MAKERS.match(last) or CALLS.search(text) or of_maf):
                     continue
-                given = [k.value for k in node.keywords if k.arg in {"model", "model_name", "llm", "model_id", "manager_llm", "function_calling_llm"}]
-                if not given and node.args and not last.endswith("Agent"):
+                given = [k.value for k in node.keywords if k.arg in {"model", "model_name", "llm", "model_id", "manager_llm", "function_calling_llm", *(maf.MODEL_SETTINGS if of_maf else ())}]
+                if not given and node.args and not last.endswith("Agent") and not of_maf:
                     given = [node.args[0]]
                 for value in given:
                     for name, changes in _names(scan, module, value):
