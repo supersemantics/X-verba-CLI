@@ -91,6 +91,25 @@ def from_callers(scan: "DecisionScan", module: Module, name: ast.Name) -> Iterat
                 yield given, other
 
 
+def opened(scan: "DecisionScan", module: Module, node: Optional[ast.AST], hops: int = 4) -> list[tuple[ast.AST, Module]]:
+    """Everything a setting can turn out to be: through names, `if`s, helpers of the project, `with` and what the code that calls hands over. `None` counts as one."""
+    found: list[tuple[ast.AST, Module]] = []
+    for way in scan.settings.ways(module, node) if node is not None else []:
+        value, home = way.value, way.home
+        if isinstance(value, ast.Name):
+            behind, there = follow(scan, home, value)
+            if behind is not value and hops:  # async with make_shell() as shell
+                found += opened(scan, there, behind, hops - 1)
+                continue
+        given = list(from_callers(scan, home, value)) if isinstance(value, ast.Name) and hops else []
+        entered = isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr in {"enter_async_context", "enter_context"} and bool(value.args)
+        for passed, where in given or ([(value.args[0], home)] if entered and hops else []):  # type: ignore[union-attr]
+            found += opened(scan, where, passed, hops - 1)
+        if value is not None and not given and not entered:
+            found.append((value, home))
+    return list({id(v): (v, h) for v, h in found}.values())
+
+
 def calls_of(scan: "DecisionScan", name: str) -> list[tuple[Module, ast.Call]]:
     """Every call in the project to something with this name."""
     if scan.calls_to is None:

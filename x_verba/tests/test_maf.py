@@ -426,6 +426,8 @@ def test_waiting_for_something_is_not_an_answer(read, loop, by_itself):
     ("LocalShellTool(approval_mode='never_require')", "not_recognised"),
     ("LocalShellTool()", "person_approves"),
     ("some_library.shell()", "cannot_match"),
+    ("make()", "person_approves"),
+    ("maybe()", "person_approves"),
 ])
 @pytest.mark.parametrize("how", [
     "async def go():\n    async with {made} as shell:\n        build(shell)\n",
@@ -433,6 +435,82 @@ def test_waiting_for_something_is_not_an_answer(read, loop, by_itself):
     "build({made})\n",
 ])
 def test_a_shell_made_in_one_place_and_handed_to_another(read, made, kind, how):
-    scan = read("import some_library\nfrom agent_framework import create_harness_agent\nfrom agent_framework.tools import LocalShellTool\n"
+    scan = read("import some_library\nfrom agent_framework import create_harness_agent\nfrom agent_framework.tools import LocalShellTool\ndef make():\n    return LocalShellTool(mode='persistent')\ndef maybe():\n    if CAREFUL:\n        return make()\n    return None\n"
                 "def build(shell):\n    return create_harness_agent(client, shell_executor=shell)\n" + how.format(made=made))
     assert seen(scan, "Shell") == kind
+
+
+@pytest.mark.parametrize("how", ["build(make() if CAREFUL else None)\n", "async def go(stack):\n    shell = await stack.enter_async_context(make() if CAREFUL else None)\n    build(shell)\n"])
+def test_a_shell_that_is_only_there_sometimes(read, how):
+    scan = read("from agent_framework import create_harness_agent\nfrom agent_framework.tools import LocalShellTool\ndef make():\n    return LocalShellTool(mode='persistent')\n"
+                "def build(shell):\n    return create_harness_agent(client, shell_executor=shell)\n" + how)
+    assert seen(scan, "Shell") == "person_approves"
+
+
+HARNESS = START + """
+from agent_framework import AggregatingSkillsSource, ClassSkill, DeduplicatingSkillsSource, FileSkillsSource, InlineSkill, SkillsProvider, create_harness_agent
+from agent_framework.monty import MontyCodeActProvider, MontyExecuteCodeTool
+"""
+
+
+@pytest.mark.parametrize("skills, group", [
+    ("SkillsProvider.from_paths('skills')", "only_reads"),
+    ("SkillsProvider.from_paths('skills', script_runner=run)", "runs_code"),
+    ("SkillsProvider(FileSkillsSource('skills'))", "only_reads"),
+    ("SkillsProvider(FileSkillsSource('skills', script_runner=None))", "only_reads"),
+    ("SkillsProvider(DeduplicatingSkillsSource(FileSkillsSource('skills', script_runner=run)))", "runs_code"),
+    ("SkillsProvider(from_a_list())", "runs_code"),
+    ("SkillsProvider(units)", "runs_code"),
+    ("SkillsProvider(notes)", "only_reads"),
+    ("SkillsProvider([notes, Converter()])", "runs_code"),
+])
+@pytest.mark.parametrize("agent", [
+    "create_harness_agent(client, skills_provider={skills})", "Agent(client=client, context_providers=[{skills}])",
+    "create_harness_agent(client, skills_provider=provider)", "create_harness_agent(client, skills_provider=first)",
+])
+def test_skills_wherever_their_script_runner_is_set(read, skills, group, agent):
+    scan = read(HARNESS + "def from_a_list():\n    sources = [FileSkillsSource('skills', script_runner=run)]\n    if MORE:\n        sources.append(other)\n"
+                "    return sources[0] if len(sources) == 1 else AggregatingSkillsSource(sources)\n"
+                "units = InlineSkill('units', 'Converts units')\n@units.script\ndef convert(amount: float):\n    return amount * 2\nnotes = InlineSkill('notes', 'Writes notes')\n"
+                "class Converter(ClassSkill):\n    @ClassSkill.script\n    def convert(self, amount: float):\n        return amount * 2\n"
+                f"def both():\n    return {skills}, [pay]\nprovider = {skills}\nfirst, rest = both()\nagent = {agent.format(skills=skills)}\n")
+    assert [a.group for a in scan.actions if a.name == "Skills"] == [group]
+
+
+@pytest.mark.parametrize("settings, code, paying", [
+    ("approval_mode='never_require'", "not_recognised", None), ("", "not_recognised", None), ("approval_mode='always_require'", "person_approves", None),
+    ("tools=[pay]", "not_recognised", "not_recognised"), ("tools=[pay], approval_mode='always_require'", "person_approves", "person_approves"),
+    ("tools=[find, tool(pay, approval_mode='always_require')]", "person_approves", "person_approves"), ("approval_mode=MODE", "cannot_match", None),
+])
+@pytest.mark.parametrize("agent", [
+    "create_harness_agent(client, context_providers=extra)\n", "Agent(client=client, context_providers=[MontyCodeActProvider({settings})])\n", "Agent(client=client, tools=[MontyExecuteCodeTool({settings})])\n",
+])
+def test_code_the_model_writes(read, settings, code, paying, agent):
+    scan = read(HARNESS + f"import os\nMODE = os.getenv('MODE')\ndef find(order_id: str):\n    return order_id\nextra = [MontyCodeActProvider({settings})]\nagent = {agent.format(settings=settings)}")
+    assert seen(scan, "Execute code") == code and next(a for a in scan.actions if a.name == "Execute code").group == "runs_code"
+    assert paying is None or seen(scan, "pay") == paying
+
+
+def test_agents_in_the_background(read):
+    scan = read(HARNESS + "helper = Agent(client=client, name='helper', tools=[pay])\nboss = create_harness_agent(client, name='boss', background_agents=[helper])\n")
+    assert [(a.display, a.why) for a in scan.actions if a.type == "handover"] == [("Hand over to helper", "helper can change things")]
+
+
+@pytest.mark.parametrize("store, shown", [("store if FILES else None", True), ("None", False), ("store", True)])
+def test_file_access_that_may_be_off_is_shown(read, store, shown):
+    scan = read(HARNESS + f"def build(files=True):\n    if files:\n        access = {store}\n    else:\n        access = None\n    return create_harness_agent(client, file_access_store=access)\nbuild()\n")
+    assert any(a.name == "File access" for a in scan.actions) is shown
+
+
+@pytest.mark.parametrize("rule, files, skills", [
+    ("SkillsProvider.all_tools_auto_approval_rule", "person_approves", "cannot_match"),
+    ("FileAccessProvider.all_tools_auto_approval_rule", "cannot_match", "person_approves"),
+    ("SkillsProvider.get_all_tools_auto_approval_rule('x')", "person_approves", "cannot_match"),
+    ("FileAccessProvider.read_only_tools_auto_approval_rule", "person_approves", "person_approves"),
+    ("lambda call: True", "cannot_match", "cannot_match"),
+])
+def test_a_rule_of_the_framework_only_covers_its_own_tools(read, rule, files, skills):
+    scan = read(HARNESS + "from agent_framework import FileAccessProvider\n"
+                f"agent = create_harness_agent(client, file_access_store=store, auto_approval_rules=[{rule}],\n"
+                "    skills_provider=SkillsProvider.from_paths('s', script_runner=run, require_script_approval=True))\n")
+    assert (seen(scan, "File access"), seen(scan, "Skills")) == (files, skills)
